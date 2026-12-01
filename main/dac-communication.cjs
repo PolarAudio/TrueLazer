@@ -18,7 +18,7 @@ async function discoverDacs(timeout = 2000, networkInterfaceIp) {
         etherdream.discoverDacs(timeout),
         showbridge.discoverDacs(timeout)
     ]);
-    
+
     // Type property is now set within the individual modules or ensured here
     idnDacs.forEach(d => d.type = 'idn');
     edDacs.forEach(d => d.type = 'EtherDream');
@@ -119,7 +119,6 @@ function sendFrame(ip, channel, points, fps, type, options) {
     const contentCount = countPoints(points);
     const decimated = decimatePoints(points, pointBudget);
     if (decimated !== points) {
-        console.warn(`[DacComm] Decimating ${ip} frame from ${contentCount} to ${pointBudget} points (pps=${targetPps}, fps=${targetFps})`);
         points = decimated;
     }
 

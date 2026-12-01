@@ -161,6 +161,35 @@ function resolveFftValue(level, baseValue, settings) {
     return baseValue;
 }
 
+function reduceChannelDistributedPoints(points, maxPointsPerSlice) {
+    const dists = points._channelDistributions;
+    if (!dists || dists.size === 0) return points;
+    const keys = Array.from(dists.keys()).sort((a, b) => dists.get(a).start - dists.get(b).start);
+    const outSlices = [];
+    const newDists = new Map();
+    let outOffset = 0;
+    for (const key of keys) {
+        const d = dists.get(key);
+        const start = Math.max(0, d.start);
+        const end = Math.min(start + d.length, points.length);
+        if (end <= start) continue;
+        const slice = points.subarray(start, end);
+        const reduced = reduceFramePoints(slice, slice.length / 8, maxPointsPerSlice);
+        if (reduced.length === 0) continue;
+        newDists.set(key, { start: outOffset, length: reduced.length });
+        outSlices.push(reduced);
+        outOffset += reduced.length;
+    }
+    const result = new Float32Array(outOffset);
+    let o = 0;
+    for (const s of outSlices) {
+        result.set(s, o);
+        o += s.length;
+    }
+    result._channelDistributions = newDists;
+    return result;
+}
+
 // Global processing buffer and utilities for performance
 let globalProcessingBuffer = new Float32Array(1024 * 8);
 let globalBufferResizeCount = 0;
@@ -285,7 +314,9 @@ export function applyEffects(frame, effects, context = {}) {
         // since no DAC budget ever exceeds this, visible output is unaffected.
         if (currentNumPoints > MAX_EFFECT_POINTS) {
             const hadDistributions = !!activePoints._channelDistributions;
-            activePoints = reduceFramePoints(activePoints, currentNumPoints, MAX_EFFECT_POINTS);
+            activePoints = hadDistributions
+                ? reduceChannelDistributedPoints(activePoints, MAX_EFFECT_POINTS)
+                : reduceFramePoints(activePoints, currentNumPoints, MAX_EFFECT_POINTS);
             currentNumPoints = activePoints.length / 8;
             if (!hadDistributions || currentNumPoints > MAX_EFFECT_POINTS) {
                 console.warn(`[effects] Frame exceeded ${MAX_EFFECT_POINTS} points; reduced to ${currentNumPoints} to prevent runaway allocation.`);
@@ -1177,6 +1208,14 @@ function applyDelay(points, numPoints, params, effectStates, instanceId, context
     // points may be the shared processing buffer whose physical length exceeds
     // the logical frame size (numPoints * 8) — always size from numPoints.
     const currentFrameLen = numPoints * 8;
+
+    // Channel mode routes delayed slices to different DACs. Previews should
+    // show the clip content BEFORE per-DAC spreading, not every DAC slice
+    // concatenated into one frame. Frame/segment modes keep their visual delay.
+    if (mode === 'channel' && context?.forPreview) {
+        return new Float32Array(points.subarray(0, currentFrameLen));
+    }
+
     if (!effectStates.has(instanceId)) effectStates.set(instanceId, []);
     const history = effectStates.get(instanceId);
     history.unshift(new Float32Array(points.subarray(0, currentFrameLen)));
@@ -1391,53 +1430,51 @@ function applyDelay(points, numPoints, params, effectStates, instanceId, context
             const index = k * delayAmount;
             echoes.push({ points: (index < history.length) ? history[index] : null, factor: Math.pow(decay, k), index: k });
         }
-        // Total point count isn't known until we walk each echo's effective length,
-        // so allocate with a conservative cap and trim at the end (started at
-        // totalPoints and grows by a 1-pt blanked bridge between echoes).
-        const totalPoints = echoes.reduce((sum, e) => sum + (e.points ? e.points.length / 8 : numPoints), 0);
-        const bufferLen = (totalPoints + Math.max(0, echoes.length - 1)) * 8;
-        const newBuffer = new Float32Array(bufferLen);
+        // Channel Delay changes per-DAC timing, not point count. Do NOT emit a
+        // concatenated `numEchoes * numPoints` buffer here: downstream point
+        // budgets would see inflated counts for left/right vs center ordering.
+        // Emit one fixed-length slice per DAC and let `_channelDistributions`
+        // route each slice; `start` order follows `step` for stable ordering.
+        const sliceLen = numPoints * 8;
+        const orderedDacIndices = Array.from(channelDelayMap.keys()).sort((a, b) => {
+            const stepA = channelDelayMap.get(a) || 0;
+            const stepB = channelDelayMap.get(b) || 0;
+            return (stepA - stepB) || (a - b);
+        });
+        const newBuffer = new Float32Array(orderedDacIndices.length * sliceLen);
+        const distributions = new Map();
         let offset = 0;
-        const echoOffsets = new Array(echoes.length);
-        for (let k = 0; k < echoes.length; k++) {
-            const echo = echoes[k]; const ePoints = echo.points; const eNum = ePoints ? ePoints.length / 8 : numPoints;
+
+        for (const dacIndex of orderedDacIndices) {
+            const step = channelDelayMap.get(dacIndex) || 0;
+            const echo = echoes[step];
+            const src = echo.points; // null => blanked echo until history fills
             const factor = echo.factor;
-            echoOffsets[k] = offset;
-            for (let i = 0; i < eNum; i++) {
-                const srcOff = i * 8; const dstOff = offset + i * 8;
-                if (ePoints) {
-                    newBuffer[dstOff] = ePoints[srcOff]; newBuffer[dstOff + 1] = ePoints[srcOff + 1]; newBuffer[dstOff + 2] = ePoints[srcOff + 2];
-                    newBuffer[dstOff + 3] = ePoints[srcOff + 3] * factor; newBuffer[dstOff + 4] = ePoints[srcOff + 4] * factor; newBuffer[dstOff + 5] = ePoints[srcOff + 5] * factor;
-                    newBuffer[dstOff + 6] = ePoints[srcOff + 6]; newBuffer[dstOff + 7] = ePoints[srcOff + 7];
+            const dstBase = offset;
+
+            for (let i = 0; i < numPoints; i++) {
+                const srcOff = i * 8;
+                const dstOff = dstBase + srcOff;
+                if (src && srcOff + 7 < src.length) {
+                    newBuffer[dstOff] = src[srcOff];
+                    newBuffer[dstOff + 1] = src[srcOff + 1];
+                    newBuffer[dstOff + 2] = src[srcOff + 2];
+                    newBuffer[dstOff + 3] = src[srcOff + 3] * factor;
+                    newBuffer[dstOff + 4] = src[srcOff + 4] * factor;
+                    newBuffer[dstOff + 5] = src[srcOff + 5] * factor;
+                    newBuffer[dstOff + 6] = src[srcOff + 6];
+                    newBuffer[dstOff + 7] = src[srcOff + 7];
                 } else {
                     newBuffer[dstOff + 6] = 1;
                 }
             }
-            offset += eNum * 8;
-            // Blanked bridge point between echoes so the concatenated frame (drawn as one
-            // sequence in the preview) doesn't fire a visible line from the end of one echo
-            // to the start of the next. Per-channel DAC slices never include the bridge.
-            if (k < echoes.length - 1) {
-                const lastOff = offset - 8;
-                newBuffer[offset] = newBuffer[lastOff];
-                newBuffer[offset + 1] = newBuffer[lastOff + 1];
-                newBuffer[offset + 2] = newBuffer[lastOff + 2];
-                newBuffer[offset + 3] = 0;
-                newBuffer[offset + 4] = 0;
-                newBuffer[offset + 5] = 0;
-                newBuffer[offset + 6] = 1;
-                newBuffer[offset + 7] = 0;
-                offset += 8;
-            }
+
+            distributions.set(dacIndex, { start: offset, length: sliceLen });
+            offset += sliceLen;
         }
-        const trimmed = new Float32Array(offset);
-        trimmed.set(newBuffer.subarray(0, offset));
-        const distributions = new Map();
-        channelDelayMap.forEach((step, dacIndex) => {
-            if (step < echoes.length) distributions.set(dacIndex, { start: echoOffsets[step], length: echoes[step].points ? echoes[step].points.length : currentFrameLen });
-        });
-        trimmed._channelDistributions = distributions;
-        return trimmed;
+
+        newBuffer._channelDistributions = distributions;
+        return newBuffer;
     }
 }
 

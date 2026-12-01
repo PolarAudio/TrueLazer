@@ -1592,6 +1592,23 @@ export const TimelineProvider = ({ children }) => {
     // first time a never-saved project is saved — no more null-path crash.
     const saveProjectAs = useCallback(() => saveProject(null, true), [saveProject]);
 
+    const exportProject = useCallback(async () => {
+        if (!window.electronAPI?.exportTimelineProject) return { success: false };
+        const result = await window.electronAPI.exportTimelineProject({
+            channels: stateRef.current.channels,
+            cues: stateRef.current.cues,
+            lanes: stateRef.current.lanes,
+            channelOrder: stateRef.current.channelOrder,
+            settings: stateRef.current.settings,
+        });
+        if (result?.success && result.projectData) {
+            historyRef.current = { past: [], future: [] };
+            dispatch({ type: 'HYDRATE', payload: result.projectData });
+            setProjectLoadTick((t) => t + 1);
+        }
+        return result;
+    }, []);
+
     const requestNewProject = useCallback(() => {
         dispatch({ type: 'RESET' });
     }, []);
@@ -1749,7 +1766,15 @@ export const TimelineProvider = ({ children }) => {
                 const exists = await window.electronAPI.checkFileExists(filePath);
                 if (!exists) throw new Error(`Audio file not found: ${filePath}`);
             }
-            const res = await fetch(`file:///${filePath}`);
+            let fileUrl = null;
+            if (window.electronAPI?.getFileUrl) {
+                fileUrl = await window.electronAPI.getFileUrl(filePath);
+            }
+            if (!fileUrl) {
+                const normalized = String(filePath).replace(/\\/g, '/');
+                fileUrl = 'file:///' + normalized.split('/').map((seg, idx) => idx === 0 ? seg : encodeURIComponent(seg)).join('/');
+            }
+            const res = await fetch(fileUrl);
             if (!res.ok) throw new Error(`HTTP error! status: ${res.status}`);
             const arrayBuffer = await res.arrayBuffer();
 
@@ -1897,12 +1922,13 @@ export const TimelineProvider = ({ children }) => {
             redo,
             saveProject,
             saveProjectAs,
+            exportProject,
             openProject,
             newProject: requestNewProject,
             refreshDacOutputSettings,
             updateDacOutputSetting,
         }),
-        [clearTimelineAudio, undo, redo, saveProject, saveProjectAs, openProject, requestNewProject, refreshDacOutputSettings, updateDacOutputSetting]
+        [clearTimelineAudio, undo, redo, saveProject, saveProjectAs, exportProject, openProject, requestNewProject, refreshDacOutputSettings, updateDacOutputSetting]
     );
 
     // Keep the module-level bridge pointed at the live timeline state/actions so

@@ -86,6 +86,8 @@ contextBridge.exposeInMainWorld(
   readIldFiles: (directoryPath) => ipcRenderer.invoke('read-ild-files', directoryPath),
   getDefaultIldFiles: () => ipcRenderer.invoke('get-default-ild-files'),
   checkFileExists: (filePath) => ipcRenderer.invoke('check-file-exists', filePath),
+  resolveAssetPath: (filePath) => ipcRenderer.invoke('resolve-asset-path', filePath),
+  getFileUrl: (filePath) => ipcRenderer.invoke('get-file-url', filePath),
   readFileContent: (filePath) => ipcRenderer.invoke('read-file-content', filePath),
   readFileAsBinary: (filePath) => ipcRenderer.invoke('read-file-as-binary', filePath),
   getFileStats: (filePath) => ipcRenderer.invoke('get-file-stats', filePath),
@@ -178,6 +180,7 @@ contextBridge.exposeInMainWorld(
   importMappings: (type) => ipcRenderer.invoke('import-mappings', type),
   saveTimelineProject: (data, defaultName, forceDialog) => ipcRenderer.invoke('save-timeline-project', data, defaultName, forceDialog),
   openTimelineProject: () => ipcRenderer.invoke('open-timeline-project'),
+  exportTimelineProject: (data) => ipcRenderer.invoke('export-timeline-project', data),
   saveShapeProject: (data, defaultName, forceDialog) => ipcRenderer.invoke('save-shape-project', data, defaultName, forceDialog),
   openShapeProject: () => ipcRenderer.invoke('open-shape-project'),
   // Output Settings as a standalone `.tlo` document, so one configuration can be

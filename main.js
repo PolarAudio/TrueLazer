@@ -1,5 +1,5 @@
 import { app, BrowserWindow, Menu, ipcMain, dialog, session, shell, clipboard } from 'electron';
-import url, { fileURLToPath } from 'url';
+import url, { fileURLToPath, pathToFileURL } from 'url';
 import path, { dirname } from 'path';
 import fs from 'fs';
 import os from 'os';
@@ -14,6 +14,7 @@ import { shouldAutoCheck, shouldOfferVersion, isPrereleaseVersion } from './src/
 import { buildWindowTitle } from './src/utils/windowTitle.js';
 import { translate } from './src/i18n/translate.js';
 import { TRANSLATIONS } from './src/i18n/translations.js';
+import { buildTimelineExportProject } from './src/utils/timelineProjectExport.js';
 import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
 const { decodeProlinkPacket } = require('./src/utils/prodjBeats.js');
@@ -1014,6 +1015,35 @@ ipcMain.on('ui-new-project', (_event, page) => {
 // twice, and createWindow runs again every time the app is re-activated with no
 // windows open (macOS 'activate', and the 'window-all-closed' -> recreate path).
 let currentTimelineProjectPath = null;
+
+const resolveAssetPathCandidates = (filePath) => {
+  if (!filePath || typeof filePath !== 'string') return [];
+  if (path.isAbsolute(filePath)) return [path.normalize(filePath)];
+  const candidates = [];
+  const seen = new Set();
+  const add = (candidate) => {
+    const normalized = path.normalize(candidate);
+    const key = process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push(normalized);
+  };
+  if (currentTimelineProjectPath) add(path.resolve(path.dirname(currentTimelineProjectPath), filePath));
+  if (currentProjectpath) add(path.resolve(path.dirname(currentProjectpath), filePath));
+  add(path.resolve(__dirname, filePath));
+  return candidates;
+};
+
+const resolveExistingAssetPath = async (filePath) => {
+  const candidates = resolveAssetPathCandidates(filePath);
+  for (const candidate of candidates) {
+    try {
+      await fs.promises.access(candidate, fs.constants.F_OK);
+      return candidate;
+    } catch { }
+  }
+  return candidates[0] || filePath;
+};
 ipcMain.handle('save-timeline-project', async (event, projectData, defaultName = null, forceDialog = false) => {
   // A saved/open project remembers its file: Ctrl+S then overwrites it
   // silently like any normal editor. A brand-new project (opened from the
@@ -1058,6 +1088,61 @@ ipcMain.handle('open-timeline-project', async (event) => {
     return data;
   } catch (error) {
     return null;
+  }
+});
+
+ipcMain.handle('export-timeline-project', async (event, projectData) => {
+  const defaultDir = currentTimelineProjectPath
+    ? path.dirname(currentTimelineProjectPath)
+    : path.join(app.getPath('documents'), 'TrueLazer');
+  const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+    title: 'Export Timeline Project',
+    defaultPath: defaultDir,
+    properties: ['openDirectory', 'createDirectory'],
+  });
+  if (canceled || !filePaths.length) return { success: false, canceled: true };
+
+  const exportDir = filePaths[0];
+  const assetsDir = path.join(exportDir, 'assets');
+  const sourceBaseDir = currentTimelineProjectPath ? path.dirname(currentTimelineProjectPath) : null;
+  const { projectData: exportedData, assets } = buildTimelineExportProject(projectData || {}, {
+    sourceBaseDir,
+  });
+
+  const missing = [];
+  for (const asset of assets) {
+    try {
+      await fs.promises.access(asset.sourceAbsPath, fs.constants.F_OK);
+    } catch {
+      missing.push(asset.sourcePath);
+    }
+  }
+  if (missing.length > 0) {
+    return {
+      success: false,
+      error: `Missing ${missing.length} referenced file(s).`,
+      missing,
+    };
+  }
+
+  try {
+    await fs.promises.mkdir(assetsDir, { recursive: true });
+    for (const asset of assets) {
+      const destAbsPath = path.join(exportDir, asset.destRelativePath);
+      await fs.promises.mkdir(path.dirname(destAbsPath), { recursive: true });
+      await fs.promises.copyFile(asset.sourceAbsPath, destAbsPath);
+    }
+
+    const projectFileName = 'timeline-project.json';
+    const projectFilePath = path.join(exportDir, projectFileName);
+    await fs.promises.writeFile(projectFilePath, JSON.stringify(exportedData, null, 2), 'utf8');
+
+    currentTimelineProjectPath = projectFilePath;
+    updateWindowTitle();
+    return { success: true, filePath: projectFilePath, projectData: exportedData, copied: assets.length };
+  } catch (error) {
+    console.error('Failed to export timeline project:', error);
+    return { success: false, error: error.message };
   }
 });
 
@@ -1768,6 +1853,7 @@ function buildApplicationMenu(mode) {
         { label: m('menu.open_project', `Open ${noun}`, { noun }), accelerator: 'CmdOrCtrl+O', registerAccelerator: false, click: projectOpen },
         { label: m('menu.save_project', `Save ${noun}`, { noun }), accelerator: 'CmdOrCtrl+S', registerAccelerator: false, click: () => projectSave(false) },
         { label: m('menu.save_project_as', `Save ${noun} As...`, { noun }), accelerator: 'CmdOrCtrl+Shift+S', registerAccelerator: false, click: () => projectSave(true) },
+        ...(currentAppPage === 'timeline' ? [{ label: m('menu.export_project', 'Export Project...'), click: () => { if (mainWindow) mainWindow.webContents.send('export-timeline-project'); } }] : []),
         { type: 'separator' },
         { label: m('menu.quit', 'Quit'), accelerator: 'CmdOrCtrl+Q', click: () => { app.quit(); } },
       ],
@@ -2464,7 +2550,7 @@ function createWindow() {
 
   ipcMain.handle('read-file-content', async (event, filePath) => {
     try {
-      const fullPath = path.isAbsolute(filePath) ? filePath : path.join(__dirname, filePath);
+      const fullPath = await resolveExistingAssetPath(filePath);
       return await fs.promises.readFile(fullPath);
     } catch (error) {
       console.error('Failed to read file content:', error);
@@ -2474,11 +2560,28 @@ function createWindow() {
 
   ipcMain.handle('check-file-exists', async (event, filePath) => {
     try {
-      const fullPath = path.isAbsolute(filePath) ? filePath : path.join(__dirname, filePath);
+      const fullPath = await resolveExistingAssetPath(filePath);
       await fs.promises.access(fullPath, fs.constants.F_OK);
       return true;
     } catch (error) {
       return false;
+    }
+  });
+
+  ipcMain.handle('resolve-asset-path', async (event, filePath) => {
+    try {
+      return await resolveExistingAssetPath(filePath);
+    } catch {
+      return filePath;
+    }
+  });
+
+  ipcMain.handle('get-file-url', async (event, filePath) => {
+    try {
+      const fullPath = await resolveExistingAssetPath(filePath);
+      return pathToFileURL(fullPath).href;
+    } catch {
+      return null;
     }
   });
 
@@ -2493,7 +2596,7 @@ function createWindow() {
 
   ipcMain.handle('read-file-as-binary', async (event, filePath) => {
     try {
-      const fullPath = path.isAbsolute(filePath) ? filePath : path.join(__dirname, filePath);
+      const fullPath = await resolveExistingAssetPath(filePath);
       const buffer = await fs.promises.readFile(fullPath);
       return buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
     } catch (error) {
@@ -2504,7 +2607,7 @@ function createWindow() {
 
   ipcMain.handle('get-file-stats', async (event, filePath) => {
     try {
-      const fullPath = path.isAbsolute(filePath) ? filePath : path.join(__dirname, filePath);
+      const fullPath = await resolveExistingAssetPath(filePath);
       const stats = await fs.promises.stat(fullPath);
       return { size: stats.size, mtime: stats.mtimeMs };
     } catch (error) {
@@ -2536,7 +2639,7 @@ function createWindow() {
 
   ipcMain.handle('read-file-for-worker', async (event, filePath, maxBytes) => {
     try {
-      const fullPath = path.isAbsolute(filePath) ? filePath : path.join(__dirname, filePath);
+      const fullPath = await resolveExistingAssetPath(filePath);
       let buffer;
       if (maxBytes) {
         const fileHandle = await fs.promises.open(fullPath, 'r');

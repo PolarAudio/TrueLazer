@@ -267,38 +267,19 @@ export function useTimelinePlayback() {
     // (Re)build the timeline audio element when the track path changes.
     const audioPath = state.settings?.audio?.path || null;
     useEffect(() => {
+        let cancelled = false;
+        let el = null;
+
         const old = audioRef.current;
         if (old) {
             try { old.pause(); } catch (_) {}
             audioRef.current = null;
         }
         audioSrcConnectedRef.current = false;
-        if (!audioPath) return;
+        if (!audioPath) return () => { cancelled = true; };
 
-        let el;
-        try {
-            el = new Audio(`file:///${audioPath}`);
-            el.preload = 'auto';
-        } catch (e) {
-            console.warn('Timeline audio create failed:', e);
-            return;
-        }
-        audioRef.current = el;
-        audioStartPendingRef.current = false;
-
-        // A track that is still loading cannot be seeked, so a play pressed
-        // during the load was silently dropped: the element then started from
-        // its own zero and the sound ran away from the playhead. Catch it
-        // here instead, and put the element where the transport is.
-        //
-        // This must happen ONCE. 'canplay' also fires every time the element
-        // refills its buffer - and seeking the element is exactly what makes
-        // it refill - so seeking on every 'canplay' turned a routine refill
-        // into: seek -> the element re-buffers -> 'canplay' -> seek. The
-        // element spent its life seeking, never advancing, and because the
-        // audio element is the transport's clock the picture followed it back
-        // and forth. That is the choppy, stuttering playback.
         const onCanPlay = () => {
+            if (cancelled || !el) return;
             if (!isPlayingRef.current) return;
             if (!audioStartPendingRef.current) return;   // already started
             try {
@@ -312,11 +293,41 @@ export function useTimelinePlayback() {
                 if (p) p.catch(() => { /* the transport handles a failed start */ });
             } catch (_) { /* the element is not seekable yet */ }
         };
-        el.addEventListener('canplay', onCanPlay);
+
+        (async () => {
+            try {
+                let fileUrl = null;
+                if (window.electronAPI?.getFileUrl) {
+                    fileUrl = await window.electronAPI.getFileUrl(audioPath);
+                }
+                if (!fileUrl) {
+                    const normalized = String(audioPath).replace(/\\/g, '/');
+                    fileUrl = 'file:///' + normalized.split('/').map((seg, idx) => idx === 0 ? seg : encodeURIComponent(seg)).join('/');
+                }
+                if (cancelled) return;
+                el = new Audio(fileUrl);
+                el.preload = 'auto';
+            } catch (e) {
+                console.warn('Timeline audio create failed:', e);
+                return;
+            }
+            if (cancelled) {
+                try { el.pause(); } catch (_) {}
+                return;
+            }
+            audioRef.current = el;
+            audioStartPendingRef.current = false;
+            el.addEventListener('canplay', onCanPlay);
+            // If the element became ready while we were setting up.
+            if (el.readyState >= 2) onCanPlay();
+        })();
 
         return () => {
-            el.removeEventListener('canplay', onCanPlay);
-            try { el.pause(); } catch (_) {}
+            cancelled = true;
+            if (el) {
+                el.removeEventListener('canplay', onCanPlay);
+                try { el.pause(); } catch (_) {}
+            }
             audioRef.current = null;
         };
     }, [audioPath]);

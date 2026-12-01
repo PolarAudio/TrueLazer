@@ -522,7 +522,7 @@ describe('applyDelay channel mode regression', () => {
     isTypedArray: true
   });
 
-  it('should insert blanked bridge points between each per-channel echo', () => {
+  it('should keep per-DAC point count unchanged across channel order', () => {
     const effectStates = new Map();
     const effects = [{
       id: 'delay',
@@ -538,22 +538,53 @@ describe('applyDelay channel mode regression', () => {
     const result = applyEffects(frame, effects, context);
     const buf = result.points;
 
-    // 3 echoes of 4 points each + 2 blanked bridge points = 14 points
-    expect(buf.length / 8).toBe(14);
+    // Channel Delay changes per-DAC timing, not point count. No bridge points
+    // are added to inflate raw budget; each DAC gets one fixed 4-point slice.
+    expect(buf.length / 8).toBe(12);
 
-    // Distributions: one 4-point slice per DAC. The blanked bridge points sit
-    // between echoes, so slice starts skip over them (0, 40, 80) — each slice is
-    // exactly the 4-point echo, never overlapping the next.
+    // Distributions: one 4-point slice per DAC. `start` order follows step,
+    // while keys remain the actual DAC indices.
     const dists = buf._channelDistributions;
     expect(dists.size).toBe(3);
     expect(dists.get(0)).toEqual({ start: 0, length: 32 });
-    expect(dists.get(1)).toEqual({ start: 40, length: 32 });
-    expect(dists.get(2)).toEqual({ start: 80, length: 32 });
+    expect(dists.get(1)).toEqual({ start: 32, length: 32 });
+    expect(dists.get(2)).toEqual({ start: 64, length: 32 });
+  });
 
-    // Bridge points (after echo 0 and echo 1) must be blanked
-    for (const idx of [4, 9]) {
-      expect(buf[idx * 8 + 6]).toBe(1); // blanking flag
-      expect(buf[idx * 8 + 3]).toBe(0); // zeroed color
+  it('should preview channel mode as source clip content before per-DAC spreading', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0.5, y: 0.5 }, { x: -1, y: 0 }, { x: 0.5, y: -1 }]);
+    const effectStates = new Map();
+    const effects = [{ id: 'delay', instanceId: 'preview-channel', params: { mode: 'channel', delayAmount: 4, decay: 0.8, delayDirection: 'left_to_right' } }];
+    const context = { effectStates, assignedDacs: ['a', 'b', 'c', 'd'], forPreview: true };
+
+    applyEffects(frame, effects, context);
+    const result = applyEffects(frame, effects, context);
+
+    expect(result.points.length / 8).toBe(frame.points.length / 8);
+    expect(result.points._channelDistributions).toBeUndefined();
+    expect(Array.from(result.points)).toEqual(Array.from(frame.points));
+  });
+
+  it('should not change raw or per-DAC point counts across channel order', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0.5, y: 0.5 }, { x: -1, y: 0 }, { x: 0.5, y: -1 }, { x: 0, y: 1 }]);
+    const assignedDacs = ['a', 'b', 'c', 'd'];
+    const counts = [];
+
+    for (const delayDirection of ['left_to_right', 'right_to_left', 'center_to_out', 'out_to_center']) {
+      const effectStates = new Map();
+      const effects = [{ id: 'delay', instanceId: 'order', params: { mode: 'channel', delayAmount: 1, decay: 0.8, delayDirection } }];
+      const context = { effectStates, assignedDacs };
+      applyEffects(frame, effects, context);
+      const result = applyEffects(frame, effects, context);
+      const rawCount = result.points.length / 8;
+      const perDac = assignedDacs.map((_, i) => result.points._channelDistributions.get(i).length / 8);
+      counts.push({ delayDirection, rawCount, perDac });
+    }
+
+    const expected = { rawCount: frame.points.length / 8 * assignedDacs.length, perDac: assignedDacs.map(() => frame.points.length / 8) };
+    for (const c of counts) {
+      expect(c.rawCount).toBe(expected.rawCount);
+      expect(c.perDac).toEqual(expected.perDac);
     }
   });
 
@@ -613,19 +644,18 @@ describe('applyDelay channel mode regression', () => {
     const result = applyEffects(frame, effects, context);
     const buf = result.points;
 
-    // Delay produced 2 echoes (4 pts each) + 1 bridge = 9 pts. Chase must NOT
-    // re-duplicate the concatenated buffer per channel (that was the "double
-    // delay" bug — every channel carrying every other channel's echoes).
-    expect(buf.length / 8).toBe(9);
+    // Delay produces one 4-point slice per DAC; Chase must NOT re-duplicate
+    // per-DAC slices or add bridge points.
+    expect(buf.length / 8).toBe(8);
     expect(buf._channelDistributions.size).toBe(2);
     expect(buf._channelDistributions.get(0)).toEqual({ start: 0, length: 32 });
-    expect(buf._channelDistributions.get(1)).toEqual({ start: 40, length: 32 });
+    expect(buf._channelDistributions.get(1)).toEqual({ start: 32, length: 32 });
 
     // progress 0.5 → t = 1 → dac0 (step 0) fully dimmed, dac1 (step 1) fully lit.
     expect(buf[0 + 6]).toBe(1);   // dac0 slice blanked by chase
     expect(buf[0 + 3]).toBe(0);   // dac0 slice RGB zeroed
-    expect(buf[40 + 6]).toBe(0);  // dac1 slice stays lit
-    expect(buf[40 + 3]).toBe(255);
+    expect(buf[32 + 6]).toBe(0);  // dac1 slice stays lit
+    expect(buf[32 + 3]).toBe(255);
   });
 
   it('should resolve custom channel order by ip:channel identity, not saved index', () => {

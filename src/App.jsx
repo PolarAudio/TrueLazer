@@ -57,6 +57,7 @@ import { applyEffects, applyOutputProcessing, applyOutputProcessingWithDwell, re
 import { scopeMasterEffects } from './utils/masterEffects';
 import { optimizePoints } from './utils/optimizer';
 import { resampleFrameToStep, DEFAULT_MAX_STEP } from './utils/pointResample';
+import { reduceFramePoints } from './utils/pointReducer';
 import { DEFAULT_PRESET, getPreset, OPT_DEFAULTS, resolvePointBudget } from './utils/hardwarePresets';
 import { effectDefinitions } from './utils/effectDefinitions';
 import { THEME_COLORS } from './utils/midiColors';
@@ -3837,6 +3838,20 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                         }
 
                         if (mergedFrame) {
+                            // Re-apply the per-output budget AFTER output processing
+                            // (dwell, safety-zone blanking/outlines, padding). Channel
+                            // Delay must not inflate PT just because its order changes.
+                            const outputBudget = resolvePointBudget(settings, playbackFpsRef.current || 30) || budgetPoints || 1000;
+                            if (mergedFrame.points instanceof Float32Array) {
+                                const numPointsOut = Math.floor(mergedFrame.points.length / 8);
+                                if (numPointsOut > outputBudget) {
+                                    mergedFrame = {
+                                        ...mergedFrame,
+                                        points: reduceFramePoints(mergedFrame.points, numPointsOut, outputBudget),
+                                    };
+                                }
+                            }
+
                             // Idle laser-off blank frames keep the DAC fed with a clean clear
                             // packet, but must not count as an active channel (would skew the
                             // active-channel count and average PPS in the stats display).
@@ -5027,7 +5042,7 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
     }, [settingsLoaded, markShowProjectClean]);
 
     useEffect(() => {
-        let unlistenNew, unlistenOpen, unlistenSave, unlistenSaveAs, unlistenLoad;
+        let unlistenNew, unlistenOpen, unlistenSave, unlistenSaveAs, unlistenLoad, unlistenExportTimeline;
 
         // Each page owns its own project file. The menu accelerators are
         // application-level, so they fire regardless of which page is showing;
@@ -5196,6 +5211,19 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
             unlistenSave = window.electronAPI.on('save-project', () => handleProjectCommand('save'));
             unlistenSaveAs = window.electronAPI.on('save-project-as', () => handleProjectCommand('saveAs'));
 
+            unlistenExportTimeline = window.electronAPI.on('export-timeline-project', async () => {
+                if (currentPageRef.current !== 'timeline') return;
+                const res = await timelineBridge.actionsRef?.current?.exportProject?.();
+                if (res?.success) {
+                    showNotification(`Exported timeline project to ${res.filePath}`);
+                } else if (res?.missing?.length) {
+                    showNotification(`Export failed: ${res.missing.length} missing file(s)`);
+                    console.warn('Timeline export missing files:', res.missing);
+                } else if (res?.error) {
+                    showNotification(`Export failed: ${res.error}`);
+                }
+            });
+
             unlistenLoad = window.electronAPI.on('load-project-data', (data) => {
                 dispatch({ type: 'LOAD_PROJECT', payload: data });
                 // The freshly opened document is the clean baseline.
@@ -5210,6 +5238,7 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
             if (unlistenOpen) unlistenOpen();
             if (unlistenSave) unlistenSave();
             if (unlistenSaveAs) unlistenSaveAs();
+            if (unlistenExportTimeline) unlistenExportTimeline();
             if (unlistenLoad) unlistenLoad();
         };
     }, []); // Run once on mount
