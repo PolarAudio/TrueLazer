@@ -126,7 +126,7 @@ describe('applyDelay', () => {
     const effects = [{
       id: 'delay',
       instanceId: 'd1',
-      params: { mode: 'frame', delayAmount: 1, steps: 2, decay: 1.0, delayDirection: 'left_to_right' }
+      params: { mode: 'frame', delayAmount: 1 / 30, steps: 2, decay: 1.0, delayDirection: 'left_to_right' }
     }];
 
     // Frame 1: Point at (0,0)
@@ -152,7 +152,7 @@ describe('applyDelay', () => {
     const effects = [{
       id: 'delay',
       instanceId: 'd1',
-      params: { mode: 'frame', delayAmount: 1, steps: 2, decay: 1.0, delayDirection: 'left_to_right' }
+      params: { mode: 'frame', delayAmount: 1 / 30, steps: 2, decay: 1.0, delayDirection: 'left_to_right' }
     }];
 
     // Frame 1: Point at (0,0)
@@ -178,7 +178,7 @@ describe('applyDelay', () => {
     const effects = [{
       id: 'delay',
       instanceId: 'd1',
-      params: { mode: 'segment', delayAmount: 1, steps: 2, decay: 1.0, delayDirection: 'left_to_right' }
+      params: { mode: 'segment', delayAmount: 1 / 30, steps: 2, decay: 1.0, delayDirection: 'left_to_right' }
     }];
 
     // 1. Initial Frame (at 0,0) - 4 points
@@ -205,7 +205,7 @@ describe('applyDelay', () => {
     const effects = [{
       id: 'delay',
       instanceId: 'd1',
-      params: { mode: 'segment', delayAmount: 2, steps: 3, decay: 0.8, delayDirection: 'left_to_right' }
+      params: { mode: 'segment', delayAmount: 2 / 30, steps: 3, decay: 0.8, delayDirection: 'left_to_right' }
     }];
 
     // 2000-point frame (> default 1024-point processing buffer)
@@ -218,6 +218,35 @@ describe('applyDelay', () => {
     expect(() => applyEffects(frame, effects, { effectStates })).not.toThrow();
     const result = applyEffects(frame, effects, { effectStates });
     expect(result.points.length / 8).toBe(2000);
+  });
+
+  it('should support 0.1 second delay increments', () => {
+    const mk = (x) => mockFrame([{ x, y: 0 }]);
+    const run = (delayAmount) => {
+      const effectStates = new Map();
+      const effects = [{
+        id: 'delay',
+        instanceId: 'd1',
+        params: { mode: 'frame', delayAmount, steps: 2, decay: 1.0, delayDirection: 'left_to_right' }
+      }];
+      const context = { effectStates, fps: 10 }; // 0.1s = 1 frame at 10fps
+      applyEffects(mk(0), effects, context); // t0
+      applyEffects(mk(1), effects, context); // t1
+      applyEffects(mk(2), effects, context); // t2
+      return getPoints(applyEffects(mk(3), effects, context)); // t3
+    };
+
+    // delayAmount 0.1s @10fps = 1 frame delay: echoes are t3 and t2
+    const pts01 = run(0.1);
+    expect(pts01.length).toBe(3);
+    expect(pts01[0].x).toBeCloseTo(3);
+    expect(pts01[2].x).toBeCloseTo(2);
+
+    // delayAmount 0.2s @10fps = 2 frame delay: echoes are t3 and t1
+    const pts02 = run(0.2);
+    expect(pts02.length).toBe(3);
+    expect(pts02[0].x).toBeCloseTo(3);
+    expect(pts02[2].x).toBeCloseTo(1);
   });
 });
 
@@ -527,7 +556,7 @@ describe('applyDelay channel mode regression', () => {
     const effects = [{
       id: 'delay',
       instanceId: 'dch',
-      params: { mode: 'channel', delayAmount: 1, decay: 1.0, delayDirection: 'left_to_right' }
+      params: { mode: 'channel', delayAmount: 1 / 30, decay: 1.0, delayDirection: 'left_to_right' }
     }];
     const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 0 }, { x: -1, y: 0 }, { x: 0.5, y: 0 }]);
     const context = { effectStates, assignedDacs: ['a', 'b', 'c'] };
@@ -572,7 +601,7 @@ describe('applyDelay channel mode regression', () => {
 
     for (const delayDirection of ['left_to_right', 'right_to_left', 'center_to_out', 'out_to_center']) {
       const effectStates = new Map();
-      const effects = [{ id: 'delay', instanceId: 'order', params: { mode: 'channel', delayAmount: 1, decay: 0.8, delayDirection } }];
+      const effects = [{ id: 'delay', instanceId: 'order', params: { mode: 'channel', delayAmount: 1 / 30, decay: 0.8, delayDirection } }];
       const context = { effectStates, assignedDacs };
       applyEffects(frame, effects, context);
       const result = applyEffects(frame, effects, context);
@@ -593,7 +622,7 @@ describe('applyDelay channel mode regression', () => {
     const effects = [{
       id: 'delay',
       instanceId: 'dch',
-      params: { mode: 'channel', delayAmount: 1, decay: 1.0, delayDirection: 'left_to_right' }
+      params: { mode: 'channel', delayAmount: 1 / 30, decay: 1.0, delayDirection: 'left_to_right' }
     }, {
       id: 'mirror',
       params: { mode: 'none', additive: true, axisOffset: 0, planeRotation: 0 }
@@ -634,7 +663,7 @@ describe('applyDelay channel mode regression', () => {
   it('should chase-modulate existing channel slices instead of duplicating the delay output', () => {
     const effectStates = new Map();
     const effects = [
-      { id: 'delay', instanceId: 'd1', params: { mode: 'channel', delayAmount: 1, decay: 1.0, delayDirection: 'left_to_right' } },
+      { id: 'delay', instanceId: 'd1', params: { mode: 'channel', delayAmount: 1 / 30, decay: 1.0, delayDirection: 'left_to_right' } },
       { id: 'chase', instanceId: 'c1', params: { mode: 'channel', steps: 2, decay: 0.8, speed: 1, overlap: 1, emptyStep: false, direction: 'left_to_right' } }
     ];
     const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 0 }, { x: -1, y: 0 }, { x: 0.5, y: 0 }]);
@@ -663,7 +692,7 @@ describe('applyDelay channel mode regression', () => {
     const effects = [{
       id: 'delay',
       instanceId: 'dco',
-      params: { mode: 'channel', useCustomOrder: true, delayAmount: 1, decay: 1.0, customOrder: [
+      params: { mode: 'channel', useCustomOrder: true, delayAmount: 1 / 30, decay: 1.0, customOrder: [
         { ip: 'A', channel: 0, originalIndex: 0 },
         { ip: 'B', channel: 0, originalIndex: 1 }
       ] }
@@ -1140,7 +1169,7 @@ describe('runaway point cap', () => {
       { id: 'mirror', instanceId: 'm2', params: { mode: 'y+', axisOffset: 0.1, additive: true } },
       { id: 'mirror', instanceId: 'm3', params: { mode: 'x+', axisOffset: -0.3, additive: true } },
       { id: 'mirror', instanceId: 'm4', params: { mode: 'y+', axisOffset: -0.2, additive: true } },
-      { id: 'delay', instanceId: 'd1', params: { mode: 'frame', delayAmount: 1, steps: 20, decay: 0.8 } }
+      { id: 'delay', instanceId: 'd1', params: { mode: 'frame', delayAmount: 1 / 30, steps: 20, decay: 0.8 } }
     ];
 
     // Un-capped: 4000 * 2^4 * 20 = 1.28M points -> formerly blew up past 100k
@@ -1156,7 +1185,7 @@ describe('runaway point cap', () => {
   it('bounds frame-mode delay output to the per-frame point budget while keeping the echo count', () => {
     const frame = mockFrame(Array.from({ length: 2000 }, (_, i) => ({ x: (i % 2) - 0.5, y: 0 })));
     const effectStates = new Map();
-    const effect = { id: 'delay', instanceId: 'fb1', params: { mode: 'frame', delayAmount: 1, steps: 20, decay: 0.8 } };
+    const effect = { id: 'delay', instanceId: 'fb1', params: { mode: 'frame', delayAmount: 1 / 30, steps: 20, decay: 0.8 } };
 
     const over = applyEffects(frame, [effect], { effectStates, time: 0 });
     expect(over.points.length / 8).toBeLessThanOrEqual(DEFAULT_FRAME_POINT_BUDGET);
@@ -1164,14 +1193,14 @@ describe('runaway point cap', () => {
 
     // Under-budget frames must pass through untouched (2000 pts, steps 1).
     const under = applyEffects(mockFrame([{ x: 0, y: 0 }, { x: 0, y: 1 }]), 
-      [{ id: 'delay', instanceId: 'fb2', params: { mode: 'frame', delayAmount: 1, steps: 1, decay: 0.8 } }],
+      [{ id: 'delay', instanceId: 'fb2', params: { mode: 'frame', delayAmount: 1 / 30, steps: 1, decay: 0.8 } }],
       { effectStates: new Map(), time: 0 });
     expect(under.points.length / 8).toBe(2);
   });
 
   it('honors an explicit context.framePointBudget override', () => {
     const frame = mockFrame(Array.from({ length: 400 }, (_, i) => ({ x: (i % 2) - 0.5, y: 0 })));
-    const effect = { id: 'delay', instanceId: 'fb3', params: { mode: 'frame', delayAmount: 1, steps: 20, decay: 0.8 } };
+    const effect = { id: 'delay', instanceId: 'fb3', params: { mode: 'frame', delayAmount: 1 / 30, steps: 20, decay: 0.8 } };
     const result = applyEffects(frame, [effect], { effectStates: new Map(), time: 0, framePointBudget: 500 });
     expect(result.points.length / 8).toBeLessThanOrEqual(500);
   });

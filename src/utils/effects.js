@@ -1216,6 +1216,15 @@ function applyDelay(points, numPoints, params, effectStates, instanceId, context
         return new Float32Array(points.subarray(0, currentFrameLen));
     }
 
+    // delayAmount is in seconds (0.1s increments). Convert to history frames
+    // using the active render/output FPS so delay timing is wall-clock stable.
+    // Legacy projects stored delayAmount as integer frame counts (1-60); migrate
+    // values above the new max to seconds so old projects don't get huge delays.
+    let delaySec = Number(delayAmount) || 0;
+    if (delaySec > 10) delaySec = delaySec / 30;
+    const fps = Math.max(1, Number(context?.fps) || 30);
+    const delayFrames = Math.max(1, Math.round(delaySec * fps));
+
     if (!effectStates.has(instanceId)) effectStates.set(instanceId, []);
     const history = effectStates.get(instanceId);
     history.unshift(new Float32Array(points.subarray(0, currentFrameLen)));
@@ -1226,7 +1235,7 @@ function applyDelay(points, numPoints, params, effectStates, instanceId, context
             return points;
         }
 
-        const maxHistory = delayAmount * steps + 1;
+        const maxHistory = delayFrames * steps + 1;
         safeTrimHistory(history, maxHistory);
         const newPoints = new Float32Array(currentFrameLen);
         for (let i = 0; i < numPoints; i++) {
@@ -1238,7 +1247,7 @@ function applyDelay(points, numPoints, params, effectStates, instanceId, context
             else if (delayDirection === 'out_to_center') step = Math.floor((1 - Math.abs(norm - 0.5) * 2) * steps);
             step = Math.min(steps - 1, Math.max(0, step));
 
-            const idx = step * delayAmount;
+            const idx = step * delayFrames;
             const echo = (idx < history.length) ? history[idx] : null;
             const factor = Math.pow(decay, step);
             const off = i * 8;
@@ -1301,12 +1310,12 @@ function applyDelay(points, numPoints, params, effectStates, instanceId, context
         return newPoints;
     } else if (mode === 'frame') {
         const numEchoes = steps;
-        const maxHistory = delayAmount * numEchoes + 1;
+        const maxHistory = delayFrames * numEchoes + 1;
         safeTrimHistory(history, maxHistory);
 
         const echoes = [];
         for (let k = 0; k < numEchoes; k++) {
-            const index = k * delayAmount;
+            const index = k * delayFrames;
             const echoPoints = (index < history.length) ? history[index] : null;
             echoes.push({
                 points: echoPoints,
@@ -1423,11 +1432,11 @@ function applyDelay(points, numPoints, params, effectStates, instanceId, context
             }
         }
         const numEchoes = maxStep + 1;
-        const maxHistory = delayAmount * numEchoes + 1;
+        const maxHistory = delayFrames * numEchoes + 1;
         safeTrimHistory(history, maxHistory);
         const echoes = [];
         for (let k = 0; k < numEchoes; k++) {
-            const index = k * delayAmount;
+            const index = k * delayFrames;
             echoes.push({ points: (index < history.length) ? history[index] : null, factor: Math.pow(decay, k), index: k });
         }
         // Channel Delay changes per-DAC timing, not point count. Do NOT emit a

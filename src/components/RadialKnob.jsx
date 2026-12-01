@@ -1,6 +1,19 @@
 import React, { useEffect, useRef } from 'react';
 
-const RadialKnob = ({ value, onChange, label, onDrop, size = 40, isAssigned, className: extraClassName, ...props }) => {
+const formatKnobValue = (val, min, max, step) => {
+    if (min === undefined || max === undefined) return `${Math.round(val * 100)}%`;
+    let actual = min + (val * (max - min));
+    if (step) {
+        const decimals = (String(step).split('.')[1] || '').length;
+        actual = Math.round(actual / step) * step;
+        actual = parseFloat(actual.toFixed(decimals));
+    }
+    const decimals = step ? (String(step).split('.')[1] || '').length : ((max - min) <= 10 ? 2 : 0);
+    const text = Number(actual).toFixed(decimals);
+    return text.replace(/\.?0+$/, '') || '0';
+};
+
+const RadialKnob = ({ value, onChange, label, onDrop, size = 40, isAssigned, min, max, step, className: extraClassName, ...props }) => {
     const knobRef = useRef(null);
     const indicatorRef = useRef(null);
     const valueTextRef = useRef(null);
@@ -10,23 +23,23 @@ const RadialKnob = ({ value, onChange, label, onDrop, size = 40, isAssigned, cla
     // value 0-1
     const rotation = -135 + (value * 270);
 
-    // Sync Ref with Prop when NOT dragging
-    useEffect(() => {
-        if (!isDraggingRef.current) {
-            draggingValueRef.current = value;
-            updateDOM(value);
-        }
-    }, [value]);
-
     const updateDOM = (val) => {
         const rot = -135 + (val * 270);
         if (indicatorRef.current) {
             indicatorRef.current.style.transform = `rotate(${rot}deg)`;
         }
         if (valueTextRef.current) {
-            valueTextRef.current.innerText = `${Math.round(val * 100)}%`;
+            valueTextRef.current.innerText = formatKnobValue(val, min, max, step);
         }
     };
+
+    // Sync Ref with Prop when NOT dragging
+    useEffect(() => {
+        if (!isDraggingRef.current) {
+            draggingValueRef.current = value;
+            updateDOM(value);
+        }
+    }, [value, min, max, step]);
 
     const handleMouseDown = (e) => {
         if (!isAssigned || e.button !== 0) return;
@@ -111,7 +124,7 @@ const RadialKnob = ({ value, onChange, label, onDrop, size = 40, isAssigned, cla
 				<div className="knob-indicator" ref={indicatorRef} style={{ transform: `rotate(${rotation}deg)` }}></div>
 			</div>
         
-			<div className="knob-value" ref={valueTextRef} style={{ fontSize: '9px', color: '#888', marginTop: '2px' }}>{Math.round(value * 100)}%</div>
+			<div className="knob-value" ref={valueTextRef} style={{ fontSize: '9px', color: '#888', marginTop: '2px' }}>{formatKnobValue(value, min, max, step)}</div>
         </div>
     );
 };

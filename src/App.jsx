@@ -1689,6 +1689,7 @@ const generateThumbnail = async (frame, effects, layerIndex, colIndex, optimizat
             processedFrame = applyEffects(frameToProcess, effects, {
                 progress: 0,
                 time: 0,
+                fps: 30,
                 effectStates: new Map(),
                 assignedDacs: []
             });
@@ -3154,6 +3155,7 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                     const processedFrame = applyEffects(frame, effectsToApply, {
                         time: i * (1000 / exportFps),
                         progress: progress,
+                        fps: exportFps,
                         effectStates: exportEffectStates,
                         syncSettings: clip?.syncSettings || {},
                         bpm: state.bpm,
@@ -3445,6 +3447,7 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                                 assignedDacs: dacList, // Pass the combined list of DACs (Layer + Clip)
                                 syncSettings: clip.syncSettings || {},
                                 bpm: bpmRef.current,
+                                fps: playbackFpsRef.current || 30,
                                 fftLevels: getFftLevels ? getFftLevels() : fftLevels // Use helper for fresh data
                             };
 
@@ -4603,6 +4606,7 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                                         const processedFrame = applyEffects(baseFrame, effectsToApply, {
                                             time: time,
                                             progress: progress,
+                                            fps,
                                             effectStates: exportEffectStates,
                                             syncSettings: effectiveSync,
                                             bpm: state.bpm,

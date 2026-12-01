@@ -51,6 +51,8 @@ export class WebGLRenderer {
     this._fullFrameCache = null;
 
     this.lastPointDrawTime = 0; // Tracks the last time points were drawn
+    this._prevRenderTs = 0;
+    this._renderFps = 60;
     this.contextLost = false;
 
     if (!this.gl) {
@@ -383,26 +385,20 @@ export class WebGLRenderer {
     const gl = this.gl;
     if (!frame || !frame.points || this.contextLost) return;
 
-    // Apply sync overrides to effects for the preview
-    // Note: applyEffects now handles parameter resolution internally if syncSettings is passed in context.
-    // However, we also have logic here that manually modifies params before calling applyEffects.
-    // Ideally, we should unify this. 
-    // `applyEffects` has been updated to use `resolveParam` internally if `syncSettings` is in context.
-    // So we can simplify this and just pass `syncSettings` and `bpm` in context.
-    
-    // BUT, the existing manual mapping here (lines 323-338 in original) handles only range/number types
-    // and calculates `newParams`.
-    // If we remove it, we rely entirely on `applyEffects`.
-    // Let's rely on 'applyEffects' which we just updated to be robust.
-    // So we pass original 'effects' and let 'applyEffects' do the work.
-    
+    const nowTs = (typeof time === 'number' && time > 0) ? time : performance.now();
+    if (this._prevRenderTs > 0 && this._prevRenderTs < nowTs) {
+      const dt = nowTs - this._prevRenderTs;
+      if (dt > 1 && dt < 1000) this._renderFps = this._renderFps * 0.85 + (1000 / dt) * 0.15;
+    }
+    this._prevRenderTs = nowTs;
+    const fps = this._renderFps || 60;
+
     // Previews should NOT be optimized as the optimizer is designed for DAC/Scanner stabilization
     // This allows the user to see the "pure" generator geometry in the preview.
     let frameToProcess = frame;
 
     // Apply effects before drawing
-    // We pass syncSettings and bpm in the context
-    const modifiedFrame = applyEffects(frameToProcess, effects, { progress, time, syncSettings, bpm, clipDuration, fftLevels, effectStates, direction: playbackDirection, style: playbackStyle, forPreview: true });
+    const modifiedFrame = applyEffects(frameToProcess, effects, { progress, time, syncSettings, bpm, clipDuration, fftLevels, effectStates, direction: playbackDirection, style: playbackStyle, forPreview: true, fps });
     const points = modifiedFrame.points;
     const isTyped = modifiedFrame.isTypedArray;
     const numPoints = isTyped ? (points.length / 8) : points.length;
