@@ -7284,13 +7284,14 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
     *      'prolink' (ProDJ Link CDJ beat-grid BPM from prolink-connect).
     *      Defaults to 'tap' so nothing changes until the user flips the toggle. - */
     const [bpmSource, setBpmSource] = useState('tap');
-    const handleBpmSourceChange = useCallback((src) => setBpmSource(src === 'tcnet' ? 'tcnet' : src === 'prolink' ? 'prolink' : src === 'stagelinq' ? 'stagelinq' : 'tap'), []);
+    const handleBpmSourceChange = useCallback((src) => setBpmSource(src === 'tcnet' ? 'tcnet' : src === 'prolink' ? 'prolink' : src === 'stagelinq' ? 'stagelinq' : src === 'abletonlink' ? 'abletonlink' : 'tap'), []);
     // Only dispatch a SET_BPM when the sourced value actually changes — the CDJ
     // reports on every status packet, and re-rendering the whole show on an
     // unchanged BPM is wasted work (and stalls the UI frame rate).
     const lastTcnetBpmRef = useRef(0);
     const lastProlinkBpmRef = useRef(0);
     const lastStagelinqBpmRef = useRef(0);
+    const lastAbletonLinkBpmRef = useRef(0);
 
     // Feeds a linked deck's BPM into the show without letting a fast pitch sweep
     // stutter the output. Two separate concerns:
@@ -7394,6 +7395,27 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
         const off = window.electronAPI.onStagelinqState((st) => {
             if (cancelled) return;
             feedBpm(st?.bpm || st?.effectiveBpm, dispatch);
+        });
+        return () => {
+            cancelled = true;
+            feedBpm.cancel();
+            off();
+        };
+    }, [dispatch, bpmSource]);
+
+    /* --- Ableton Link BPM sync: when BPM source is Ableton Link, feed Link tempo
+     *     into the deck BPM. Boots the Link listener so status packets start
+     *     flowing immediately. ----------------------------------------------- */
+    useEffect(() => {
+        if (!window.electronAPI || bpmSource !== 'abletonlink') return;
+        if (window.electronAPI.startAbletonLinkListener) {
+            window.electronAPI.startAbletonLinkListener();
+        }
+        let cancelled = false;
+        const feedBpm = createBpmFeeder(lastAbletonLinkBpmRef);
+        const off = window.electronAPI.onAbletonLinkStatus((st) => {
+            if (cancelled) return;
+            feedBpm(st?.bpm, dispatch);
         });
         return () => {
             cancelled = true;
