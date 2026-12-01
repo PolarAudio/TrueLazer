@@ -25,7 +25,7 @@ export const OPT_DEFAULTS = {
     interpDistance: 300,       // 0-1000  lit interpolation distance (0-1000 scale)
     cornerDwell: 6,            // 0-30
     cornerThreshold: 60,       // 0-120 (degrees)
-    minPadding: 200,           // 0-1000  minimum points per frame
+    minPadding: 0,             // 0-1000  optional minimum points per frame (soft floor, budget-capped)
 };
 
 // Normalize the 0-1000 interpolation-distance scale into display units
@@ -68,7 +68,7 @@ const PRESET_OPTIMIZER = {
             interpDistance: 450,
             cornerDwell: 8,
             cornerThreshold: 60,
-            minPadding: 200,
+            minPadding: 0,
         },
     },
     // Common systems: 25-35k pps (DEFAULT). Balanced settings = app defaults.
@@ -96,7 +96,7 @@ const PRESET_OPTIMIZER = {
             interpDistance: 220,
             cornerDwell: 6,
             cornerThreshold: 60,
-            minPadding: 200,
+            minPadding: 0,
         },
     },
 };
