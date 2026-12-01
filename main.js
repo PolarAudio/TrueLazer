@@ -1,5 +1,5 @@
 import { app, BrowserWindow, Menu, ipcMain, dialog, session, shell, clipboard } from 'electron';
-import url, { fileURLToPath } from 'url';
+import url, { fileURLToPath, pathToFileURL } from 'url';
 import path, { dirname } from 'path';
 import fs from 'fs';
 import os from 'os';
@@ -10,8 +10,11 @@ import { execFile } from 'child_process';
 import dgram from 'dgram';
 import { redactPrivateInfo } from './src/utils/redact.js';
 import { isAllowedExternalUrl } from './src/utils/externalUrl.js';
-import { shouldAutoCheck, shouldOfferVersion } from './src/utils/updatePolicy.js';
+import { shouldAutoCheck, shouldOfferVersion, isPrereleaseVersion } from './src/utils/updatePolicy.js';
 import { buildWindowTitle } from './src/utils/windowTitle.js';
+import { translate } from './src/i18n/translate.js';
+import { TRANSLATIONS } from './src/i18n/translations.js';
+import { buildTimelineExportProject } from './src/utils/timelineProjectExport.js';
 import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
 const { decodeProlinkPacket } = require('./src/utils/prodjBeats.js');
@@ -22,6 +25,12 @@ const __dirname = dirname(__filename);
 
 import dacCommunication from './main/dac-communication.cjs';
 const { discoverDacs, sendFrame, sendIdleFrame, getNetworkInterfaces, getDacServices, closeAll, stopSending, setDacStatusCallback } = dacCommunication;
+const showbridgeModule = require('./main/showbridge-communication.cjs');
+
+// Companion (Laser Zone Tool) — PIN-protected LAN server for phones/tablets.
+// Off by default; starts only via companion-start IPC (Settings toggle).
+import companionModule from './main/companion-server.cjs';
+const { createCompanionServer, generatePin, scanChannelKeys, unionAvailableKeys } = companionModule;
 
 // Setup DAC Status Listener
 setDacStatusCallback((ip, status) => {
@@ -61,6 +70,11 @@ app.commandLine.appendSwitch('disable-http-cache');
 app.commandLine.appendSwitch('disable-autofill');
 
 const isDev = process.env.NODE_ENV === 'development';
+let currentLocale = 'en';
+const m = (key, fallback, params) => {
+    const v = translate(currentLocale, key, params);
+    return v === key ? (fallback ?? key) : v;
+};
 
 // Persistent main-process log. Packaged Electron apps have no visible console,
 // so on a silent crash everything is lost. Mirror console output to
@@ -129,6 +143,50 @@ let mainWindow; // Global variable to store the main window instance
 let currentThumbnailRenderMode = 'still'; // Global variable to store the current thumbnail render mode
 let audioDevices = []; // Global variable to store audio devices
 let currentAudioDeviceId = 'default';
+
+// Native OS popups (native context menus, file dialogs) can keep the window's
+// activation even after they close — the renderer keeps painting but pointer
+// events never reach it, so buttons/selects look dead until the user
+// re-activates the window. Any native popup must be followed by a focus
+// restore for the main window, or the app appears broken until the user
+// clicks elsewhere and back.
+const restoreWindowFocus = () => {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const win = mainWindow;
+  // Defer so the OS finishes dismissing the popup/dialog before we reclaim
+  // activation (focusing while it still holds activation just no-ops).
+  setTimeout(() => {
+    if (!win.isDestroyed()) win.focus();
+  }, 80);
+};
+
+// Open a native popup menu and hand activation back to the main window when
+// it closes. Use this INSTEAD of menu.popup({ window: mainWindow }) directly.
+const popupWithFocusRestore = (menu) => {
+  if (!menu) return;
+  menu.once('menu-will-close', restoreWindowFocus);
+  menu.popup({ window: mainWindow });
+};
+
+// Same guarantee for the native file dialogs: patch the shared dialog object
+// once so every showOpenDialog/showSaveDialog call (all 16 sites, present and
+// future) restores window activation after the dialog resolves.
+try {
+  const origShowOpenDialog = dialog.showOpenDialog.bind(dialog);
+  const origShowSaveDialog = dialog.showSaveDialog.bind(dialog);
+  dialog.showOpenDialog = async (...args) => {
+    const r = await origShowOpenDialog(...args);
+    restoreWindowFocus();
+    return r;
+  };
+  dialog.showSaveDialog = async (...args) => {
+    const r = await origShowSaveDialog(...args);
+    restoreWindowFocus();
+    return r;
+  };
+} catch (e) {
+  console.warn('[focus] native dialog focus restore not installed:', e);
+}
 
 // Define the schema for settings
 const schema = {
@@ -238,12 +296,14 @@ const schema = {
     type: 'object',
     properties: {
       autoCheck: { type: 'boolean', default: true },
+      allowPrerelease: { type: 'boolean', default: false },
       skippedVersion: { type: 'string', default: '' },
       lastCheckAt: { type: 'number', default: 0 },
       pendingVersion: { type: 'string', default: '' },
     },
     default: {
       autoCheck: true,
+      allowPrerelease: false,
       skippedVersion: '',
       lastCheckAt: 0,
       pendingVersion: '',
@@ -254,6 +314,18 @@ const schema = {
 // Initialize electron-store
 const store = new Store({ schema });
 // store.clear(); // Uncomment to clear store on startup for debugging
+
+// Apply persisted Showbridge tuning values (tunable for testing)
+const applyPersisted = (key, setterName) => {
+  const v = store.get(key);
+  if (typeof v === 'number' && showbridgeModule[setterName]) showbridgeModule[setterName](v);
+};
+applyPersisted('showbridgeChunkStaggerMs', 'setChunkStaggerMs');
+applyPersisted('showbridgeLeadInCount', 'setLeadInCount');
+applyPersisted('showbridgeHoldCount', 'setHoldCount');
+applyPersisted('showbridgeCloseShapeThreshold', 'setCloseShapeThreshold');
+applyPersisted('showbridgeInterpStepSize', 'setInterpStepSize');
+applyPersisted('showbridgePps', 'setShowbridgePps');
 
 let shortcutsState = store.get('shortcutsState');
 
@@ -493,6 +565,51 @@ ipcMain.handle('set-fft-settings', (event, fftSettings) => {
   store.set('fftSettings', fftSettings);
 });
 
+// Showbridge chunk stagger (tunable inter-chunk spacing for testing)
+ipcMain.handle('get-showbridge-chunk-stagger', () => {
+  return showbridgeModule.getChunkStaggerMs ? showbridgeModule.getChunkStaggerMs() : 6;
+});
+ipcMain.handle('set-showbridge-chunk-stagger', (event, ms) => {
+  const v = Number(ms);
+  if (Number.isFinite(v) && v >= 0) {
+    if (showbridgeModule.setChunkStaggerMs) showbridgeModule.setChunkStaggerMs(v);
+    store.set('showbridgeChunkStaggerMs', v);
+  }
+  return showbridgeModule.getChunkStaggerMs ? showbridgeModule.getChunkStaggerMs() : 6;
+});
+
+// Showbridge tuning knobs (tunable for testing)
+ipcMain.handle('get-showbridge-lead-in', () => showbridgeModule.getLeadInCount ? showbridgeModule.getLeadInCount() : 10);
+ipcMain.handle('set-showbridge-lead-in', (event, v) => {
+  const n = Number(v);
+  if (Number.isFinite(n) && n >= 0) { if (showbridgeModule.setLeadInCount) showbridgeModule.setLeadInCount(n); store.set('showbridgeLeadInCount', n); }
+  return showbridgeModule.getLeadInCount ? showbridgeModule.getLeadInCount() : 10;
+});
+ipcMain.handle('get-showbridge-hold-count', () => showbridgeModule.getHoldCount ? showbridgeModule.getHoldCount() : 20);
+ipcMain.handle('set-showbridge-hold-count', (event, v) => {
+  const n = Number(v);
+  if (Number.isFinite(n) && n >= 0) { if (showbridgeModule.setHoldCount) showbridgeModule.setHoldCount(n); store.set('showbridgeHoldCount', n); }
+  return showbridgeModule.getHoldCount ? showbridgeModule.getHoldCount() : 20;
+});
+ipcMain.handle('get-showbridge-close-threshold', () => showbridgeModule.getCloseShapeThreshold ? showbridgeModule.getCloseShapeThreshold() : 0.05);
+ipcMain.handle('set-showbridge-close-threshold', (event, v) => {
+  const n = Number(v);
+  if (Number.isFinite(n) && n >= 0) { if (showbridgeModule.setCloseShapeThreshold) showbridgeModule.setCloseShapeThreshold(n); store.set('showbridgeCloseShapeThreshold', n); }
+  return showbridgeModule.getCloseShapeThreshold ? showbridgeModule.getCloseShapeThreshold() : 0.05;
+});
+ipcMain.handle('get-showbridge-interp-step', () => showbridgeModule.getInterpStepSize ? showbridgeModule.getInterpStepSize() : 0.05);
+ipcMain.handle('set-showbridge-interp-step', (event, v) => {
+  const n = Number(v);
+  if (Number.isFinite(n) && n > 0) { if (showbridgeModule.setInterpStepSize) showbridgeModule.setInterpStepSize(n); store.set('showbridgeInterpStepSize', n); }
+  return showbridgeModule.getInterpStepSize ? showbridgeModule.getInterpStepSize() : 0.05;
+});
+ipcMain.handle('get-showbridge-pps', () => showbridgeModule.getShowbridgePps ? showbridgeModule.getShowbridgePps() : 30);
+ipcMain.handle('set-showbridge-pps', (event, v) => {
+  const n = Number(v);
+  if (Number.isFinite(n) && n >= 1 && n <= 255) { if (showbridgeModule.setShowbridgePps) showbridgeModule.setShowbridgePps(n); store.set('showbridgePps', n); }
+  return showbridgeModule.getShowbridgePps ? showbridgeModule.getShowbridgePps() : 30;
+});
+
 ipcMain.handle('set-selected-audio-input', (event, deviceId) => {
   store.set('selectedAudioInputDeviceId', deviceId);
 });
@@ -516,6 +633,16 @@ ipcMain.handle('set-dac-output-settings', (event, dacOutputSettings) => {
   const merged = { ...current, ...incoming };
   store.set('dacOutputSettings', merged);
   broadcastDacOutputSettings(merged);
+  // Forward desktop edits live to any companion clients (phones).
+  try {
+    if (typeof companionServer !== 'undefined' && companionServer && companionServer.getStatus().running) {
+      for (const [key, settings] of Object.entries(incoming)) {
+        if (settings && typeof settings === 'object') {
+          companionServer.broadcastSettingsChanged(key, settings, null, 'desktop');
+        }
+      }
+    }
+  } catch { /* companion must never break the desktop save path */ }
 });
 
 // Push the current map to every open window.
@@ -525,6 +652,151 @@ function broadcastDacOutputSettings(settings) {
     if (!win.isDestroyed()) win.webContents.send('dac-output-settings-changed', payload);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Companion (Laser Zone Tool) — Step 3 IPC. Off by default. The server reads
+// via store.get and writes via the same merge + broadcast so desktop windows
+// and phones always converge on one map. PIN rotates on every start.
+// ---------------------------------------------------------------------------
+let companionServer = null;
+let companionStaticDir = null;
+// Which outputs the phone may see/edit. Two sources feed this, unioned:
+//   companionReportedKeys — the desktop window's live DAC list (a scan or the
+//     open project), pushed from App.jsx via companion-set-available
+//   companionScanKeys     — what the last discovery in THIS process found,
+//     recorded straight from the discover/get-services IPC below
+// Keeping both means a phone does not depend on a single renderer effect
+// firing at the right moment; whichever source updates first makes the
+// hardware visible, and either one going stale cannot blank the list.
+let companionReportedKeys = null; // Set<string>|null
+let companionScanKeys = null;     // Set<string>|null
+let companionScanChannels = new Map(); // ip -> Set<string> from the latest scan
+let companionPublishedCount = null;
+
+function getCompanionAvailableKeys() {
+  return unionAvailableKeys(companionReportedKeys, companionScanKeys);
+}
+
+function publishCompanionAvailability(source) {
+  const keys = getCompanionAvailableKeys();
+  try {
+    if (companionServer && companionServer.getStatus().running) {
+      // null = no filter (no source has reported yet)
+      companionServer.setAvailableKeys(keys ? [...keys] : null);
+    }
+  } catch { /* availability must never break a scan */ }
+  const count = keys ? keys.size : null;
+  if (count !== companionPublishedCount) {
+    companionPublishedCount = count;
+    console.log(`[Companion] outputs offered to phones: ${count == null ? 'all' : count} (${source})`);
+  }
+  return count;
+}
+
+// A scan replaces the previous scan's channels: hardware that is gone must
+// disappear. The desktop-reported list is left alone until the renderer
+// pushes the new one, so the phone does not flicker mid-scan.
+function recordCompanionScanStart(dacs) {
+  companionScanChannels = new Map();
+  for (const dac of Array.isArray(dacs) ? dacs : []) {
+    if (dac && typeof dac.ip === 'string' && dac.ip) companionScanChannels.set(dac.ip, new Set());
+  }
+  companionScanKeys = new Set();
+  publishCompanionAvailability('scan');
+}
+
+function recordCompanionScanServices(ip, type, services) {
+  if (typeof ip !== 'string' || !ip) return;
+  companionScanChannels.set(ip, scanChannelKeys(ip, type, services));
+  const all = new Set();
+  for (const set of companionScanChannels.values()) {
+    for (const key of set) all.add(key);
+  }
+  companionScanKeys = all;
+  publishCompanionAvailability('scan');
+}
+
+function getCompanionStaticDir() {
+  if (companionStaticDir) return companionStaticDir;
+  // dist/companion ships inside the asar (see package.json files dist/**/*),
+  // so resolve relative to __dirname in both dev and packaged builds.
+  companionStaticDir = path.join(__dirname, 'dist', 'companion');
+  return companionStaticDir;
+}
+function ensureCompanionServer() {
+  if (!companionServer) {
+    companionServer = createCompanionServer({
+      getSettingsMap: () => store.get('dacOutputSettings') || {},
+      getAvailableKeys: () => {
+        const keys = getCompanionAvailableKeys();
+        return keys ? [...keys] : null;
+      },
+      applySettingsPatch: (key, next, meta) => {
+        // Same merge semantic as set-dac-output-settings, single key.
+        const current = store.get('dacOutputSettings') || {};
+        store.set('dacOutputSettings', { ...current, [key]: next });
+        const merged = store.get('dacOutputSettings') || {};
+        broadcastDacOutputSettings(merged);
+        // Echo to phones so desktop edits appear live on the companion too.
+        companionServer && companionServer.broadcastSettingsChanged(key, next, meta.revision, 'desktop');
+      },
+      staticDir: getCompanionStaticDir(),
+    });
+  }
+  return companionServer;
+}
+ipcMain.handle('companion-start', async () => {
+  const srv = ensureCompanionServer();
+  // Fresh PIN per enable session: a stale printed QR can never reopen
+  // a phone from an older show.
+  try { srv.setPin(generatePin()); } catch {}
+  const status = await srv.start();
+  console.log(`[Companion] started at ${status.url} (mDNS ${status.mdns?.instance || ''})`);
+  return status;
+});
+ipcMain.handle('companion-stop', async () => {
+  if (!companionServer) return { running: false };
+  const status = await companionServer.stop();
+  console.log('[Companion] stopped');
+  return status;
+});
+ipcMain.handle('companion-status', async () => {
+  if (!companionServer) return { running: false };
+  return companionServer.getStatus();
+});
+ipcMain.handle('companion-set-available', async (_event, payload) => {
+  const keys = Array.isArray(payload?.keys) ? payload.keys.filter((k) => typeof k === 'string') : null;
+  companionReportedKeys = keys ? new Set(keys) : null;
+  const count = publishCompanionAvailability('desktop');
+  return { ok: true, count: count ?? 0 };
+});
+ipcMain.handle('companion-rotate-pin', async () => {
+  if (!companionServer || !companionServer.getStatus().running) {
+    return { ok: false, error: 'Companion is not running.' };
+  }
+  companionServer.setPin(generatePin());
+  const status = companionServer.getStatus();
+  console.log(`[Companion] PIN rotated at ${status.url}`);
+  return { ok: true, status };
+});
+ipcMain.handle('companion-qr', async (_event, payload) => {
+  if (!companionServer) return { ok: false, error: 'Companion is not running.' };
+  const status = companionServer.getStatus();
+  if (!status.running) return { ok: false, error: 'Companion is not running.' };
+  // Prefer the caller's LAN pick, else the first non-loopback address.
+  const want = payload && typeof payload.address === 'string' ? payload.address : null;
+  const lane = want && (status.lan || []).some((l) => l.address === want)
+    ? want
+    : (status.lan && status.lan[0] ? status.lan[0].address : '127.0.0.1');
+  const url = `http://${lane}:${status.port}/?pin=${status.pin}`;
+  try {
+    const QRCode = require('qrcode');
+    const dataUrl = await QRCode.toDataURL(url, { width: 200, margin: 1, errorCorrectionLevel: 'M' });
+    return { ok: true, url, dataUrl };
+  } catch (e) {
+    return { ok: false, url, error: e.message };
+  }
+});
 
 ipcMain.handle('set-thumbnail-render-mode', (event, mode) => {
   store.set('thumbnailRenderMode', mode);
@@ -743,6 +1015,35 @@ ipcMain.on('ui-new-project', (_event, page) => {
 // twice, and createWindow runs again every time the app is re-activated with no
 // windows open (macOS 'activate', and the 'window-all-closed' -> recreate path).
 let currentTimelineProjectPath = null;
+
+const resolveAssetPathCandidates = (filePath) => {
+  if (!filePath || typeof filePath !== 'string') return [];
+  if (path.isAbsolute(filePath)) return [path.normalize(filePath)];
+  const candidates = [];
+  const seen = new Set();
+  const add = (candidate) => {
+    const normalized = path.normalize(candidate);
+    const key = process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push(normalized);
+  };
+  if (currentTimelineProjectPath) add(path.resolve(path.dirname(currentTimelineProjectPath), filePath));
+  if (currentProjectpath) add(path.resolve(path.dirname(currentProjectpath), filePath));
+  add(path.resolve(__dirname, filePath));
+  return candidates;
+};
+
+const resolveExistingAssetPath = async (filePath) => {
+  const candidates = resolveAssetPathCandidates(filePath);
+  for (const candidate of candidates) {
+    try {
+      await fs.promises.access(candidate, fs.constants.F_OK);
+      return candidate;
+    } catch { }
+  }
+  return candidates[0] || filePath;
+};
 ipcMain.handle('save-timeline-project', async (event, projectData, defaultName = null, forceDialog = false) => {
   // A saved/open project remembers its file: Ctrl+S then overwrites it
   // silently like any normal editor. A brand-new project (opened from the
@@ -787,6 +1088,61 @@ ipcMain.handle('open-timeline-project', async (event) => {
     return data;
   } catch (error) {
     return null;
+  }
+});
+
+ipcMain.handle('export-timeline-project', async (event, projectData) => {
+  const defaultDir = currentTimelineProjectPath
+    ? path.dirname(currentTimelineProjectPath)
+    : path.join(app.getPath('documents'), 'TrueLazer');
+  const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+    title: 'Export Timeline Project',
+    defaultPath: defaultDir,
+    properties: ['openDirectory', 'createDirectory'],
+  });
+  if (canceled || !filePaths.length) return { success: false, canceled: true };
+
+  const exportDir = filePaths[0];
+  const assetsDir = path.join(exportDir, 'assets');
+  const sourceBaseDir = currentTimelineProjectPath ? path.dirname(currentTimelineProjectPath) : null;
+  const { projectData: exportedData, assets } = buildTimelineExportProject(projectData || {}, {
+    sourceBaseDir,
+  });
+
+  const missing = [];
+  for (const asset of assets) {
+    try {
+      await fs.promises.access(asset.sourceAbsPath, fs.constants.F_OK);
+    } catch {
+      missing.push(asset.sourcePath);
+    }
+  }
+  if (missing.length > 0) {
+    return {
+      success: false,
+      error: `Missing ${missing.length} referenced file(s).`,
+      missing,
+    };
+  }
+
+  try {
+    await fs.promises.mkdir(assetsDir, { recursive: true });
+    for (const asset of assets) {
+      const destAbsPath = path.join(exportDir, asset.destRelativePath);
+      await fs.promises.mkdir(path.dirname(destAbsPath), { recursive: true });
+      await fs.promises.copyFile(asset.sourceAbsPath, destAbsPath);
+    }
+
+    const projectFileName = 'timeline-project.json';
+    const projectFilePath = path.join(exportDir, projectFileName);
+    await fs.promises.writeFile(projectFilePath, JSON.stringify(exportedData, null, 2), 'utf8');
+
+    currentTimelineProjectPath = projectFilePath;
+    updateWindowTitle();
+    return { success: true, filePath: projectFilePath, projectData: exportedData, copied: assets.length };
+  } catch (error) {
+    console.error('Failed to export timeline project:', error);
+    return { success: false, error: error.message };
   }
 });
 
@@ -1132,10 +1488,38 @@ const sendUpdateStatus = (payload) => {
   }
 };
 
-const updatePrefs = () => store.get('updatePreferences') || {};
+const updatePrefs = () => {
+  const raw = store.get('updatePreferences') || {};
+  // Normalise any of the alias names a caller may have used into the single
+  // canonical `allowPrerelease` flag.
+  const allow = raw.allowPrerelease === true || raw.includePrerelease === true ||
+    raw.includePrereleaseVersions === true || raw.allowPrereleaseVersions === true ||
+    raw.prerelease === true || raw.checkPrerelease === true ||
+    raw.includePatchAndExperimental === true || raw.allowPatchAndExperimental === true;
+  return { ...raw, allowPrerelease: raw.allowPrerelease === true || allow };
+};
 
 const setUpdatePrefs = (patch) => {
-  const next = { ...updatePrefs(), ...patch };
+  const next = { ...updatePrefs() };
+  if (patch && typeof patch === 'object') {
+    if (typeof patch.autoCheck === 'boolean') next.autoCheck = patch.autoCheck;
+    if (typeof patch.allowPrerelease === 'boolean') next.allowPrerelease = patch.allowPrerelease;
+    // Accept the same option under a few friendly names.
+    if (patch.includePrerelease === true || patch.includePrereleaseVersions === true ||
+        patch.allowPrereleaseVersions === true || patch.prerelease === true ||
+        patch.checkPrerelease === true || patch.includePatchAndExperimental === true ||
+        patch.allowPatchAndExperimental === true) next.allowPrerelease = true;
+    if (patch.includePrerelease === false || patch.allowPrerelease === false ||
+        patch.prerelease === false || patch.checkPrerelease === false) {
+      // Only force off when explicitly set false via the canonical flag.
+      if (patch.allowPrerelease === false) next.allowPrerelease = false;
+    }
+    if (typeof patch.skippedVersion === 'string') next.skippedVersion = patch.skippedVersion;
+    if (typeof patch.lastCheckAt === 'number') next.lastCheckAt = patch.lastCheckAt;
+    if (typeof patch.pendingVersion === 'string') next.pendingVersion = patch.pendingVersion;
+  } else if (patch) {
+    Object.assign(next, patch);
+  }
   store.set('updatePreferences', next);
   return next;
 };
@@ -1167,6 +1551,15 @@ const setupAutoUpdater = async () => {
   }
   autoUpdater = updater;
 
+  // Allow pre-release (-patch / -experimental) versions when the user opted in,
+  // or when the running build is itself a pre-release (so patch users keep
+  // receiving patch-channel updates).
+  try {
+    const prefs = updatePrefs();
+    autoUpdater.allowPrerelease = isPrereleaseVersion(app.getVersion()) || prefs.allowPrerelease === true;
+    autoUpdater.allowDowngrade = false;
+  } catch (e) { /* ignore */ }
+
   // The updater logs to stdout, which a packaged app does not have. Route it
   // into the same log the report window can attach.
   autoUpdater.logger = {
@@ -1184,11 +1577,18 @@ const setupAutoUpdater = async () => {
   });
   autoUpdater.on('update-available', (info) => {
     const version = info && info.version ? info.version : '';
-    if (!shouldOfferVersion({ version, currentVersion: app.getVersion(), skippedVersion: updatePrefs().skippedVersion })) {
+    const prefs = updatePrefs();
+    const allowed = prefs.allowPrerelease === true || isPrereleaseVersion(app.getVersion());
+    if (!shouldOfferVersion({ version, currentVersion: app.getVersion(), skippedVersion: prefs.skippedVersion, allowPrerelease: allowed })) {
       sendUpdateStatus({ phase: 'up-to-date', version: app.getVersion() });
       return;
     }
-    sendUpdateStatus({ phase: 'available', version });
+    sendUpdateStatus({
+      phase: 'available',
+      version,
+      prerelease: isPrereleaseVersion(version),
+      requiresApproval: isPrereleaseVersion(version),
+    });
   });
   autoUpdater.on('update-not-available', () => {
     sendUpdateStatus({ phase: 'up-to-date', version: app.getVersion() });
@@ -1226,6 +1626,9 @@ const checkForUpdates = async ({ manual = false } = {}) => {
     return { success: false, error: 'Auto-update is not available in this build.' };
   }
   const prefs = updatePrefs();
+  if (autoUpdater) {
+    autoUpdater.allowPrerelease = isPrereleaseVersion(app.getVersion()) || prefs.allowPrerelease === true;
+  }
   if (!manual && !shouldAutoCheck(prefs)) {
     return { success: true, skipped: true };
   }
@@ -1308,12 +1711,7 @@ ipcMain.handle('skip-update', async (_event, version) => {
 });
 ipcMain.handle('get-update-preferences', async () => updatePrefs());
 ipcMain.handle('set-update-preferences', async (_event, patch) => {
-  const next = { ...updatePrefs() };
-  if (patch && typeof patch === 'object') {
-    if (typeof patch.autoCheck === 'boolean') next.autoCheck = patch.autoCheck;
-    if (typeof patch.skippedVersion === 'string') next.skippedVersion = patch.skippedVersion;
-  }
-  store.set('updatePreferences', next);
+  const next = setUpdatePrefs(patch);
   return next;
 });
 
@@ -1438,37 +1836,38 @@ function buildApplicationMenu(mode) {
 
   const menuTemplate = [
     {
-      label: 'TrueLazer',
+      label: m('menu.truelazer', 'TrueLazer'),
       submenu: [
-        { label: 'About', click: () => act('about') },
+        { label: m('menu.about', 'About'), click: () => act('about') },
         { type: 'separator' },
-        { label: 'Shape Builder', click: () => act('shapeBuilder') },
+        { label: m('menu.shape_builder', 'Shape Builder'), click: () => act('shapeBuilder') },
         { type: 'separator' },
-        { label: 'Timeline Editor', click: () => act('timeline') },
+        { label: m('menu.timeline_editor', 'Timeline Editor'), click: () => act('timeline') },
         { type: 'separator' },
         // The accelerators below are DISPLAY ONLY (registerAccelerator: false). The
         // keys are handled by the renderer in App.jsx so that New/Open/Save
         // behave identically no matter what currently has focus. Registering
         // them here as well meant two handlers for one keypress, which is how
         // Ctrl+S ended up saving twice and writing a stray .tlp.
-        { label: 'New Project', accelerator: 'CmdOrCtrl+N', registerAccelerator: false, click: projectNew },
-        { label: `Open ${noun}`, accelerator: 'CmdOrCtrl+O', registerAccelerator: false, click: projectOpen },
-        { label: `Save ${noun}`, accelerator: 'CmdOrCtrl+S', registerAccelerator: false, click: () => projectSave(false) },
-        { label: `Save ${noun} As...`, accelerator: 'CmdOrCtrl+Shift+S', registerAccelerator: false, click: () => projectSave(true) },
+        { label: m('menu.new_project', 'New Project'), accelerator: 'CmdOrCtrl+N', registerAccelerator: false, click: projectNew },
+        { label: m('menu.open_project', `Open ${noun}`, { noun }), accelerator: 'CmdOrCtrl+O', registerAccelerator: false, click: projectOpen },
+        { label: m('menu.save_project', `Save ${noun}`, { noun }), accelerator: 'CmdOrCtrl+S', registerAccelerator: false, click: () => projectSave(false) },
+        { label: m('menu.save_project_as', `Save ${noun} As...`, { noun }), accelerator: 'CmdOrCtrl+Shift+S', registerAccelerator: false, click: () => projectSave(true) },
+        ...(currentAppPage === 'timeline' ? [{ label: m('menu.export_project', 'Export Project...'), click: () => { if (mainWindow) mainWindow.webContents.send('export-timeline-project'); } }] : []),
         { type: 'separator' },
-        { label: 'Quit', accelerator: 'CmdOrCtrl+Q', click: () => { app.quit(); } },
+        { label: m('menu.quit', 'Quit'), accelerator: 'CmdOrCtrl+Q', click: () => { app.quit(); } },
       ],
     },
     {
-      label: 'Settings',
+      label: m('menu.settings', 'Settings'),
       submenu: [
-        { label: 'General Settings...', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'settings-general'); } },
-        { label: 'Link/Sync Settings...', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'link-sync-settings'); } },
+        { label: m('menu.general_settings', 'General Settings...'), click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'settings-general'); } },
+        { label: m('menu.link_sync_settings', 'Link/Sync Settings...'), click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'link-sync-settings'); } },
         {
-          label: 'Audio Settings',
+          label: m('menu.audio_settings', 'Audio Settings'),
           submenu: [
             {
-              label: 'Audio Output',
+              label: m('menu.audio_output', 'Audio Output'),
               submenu: audioDevices.length > 0
                 ? [
                   ...audioDevices.map(device => ({
@@ -1481,15 +1880,15 @@ function buildApplicationMenu(mode) {
                     }
                   })),
                   { type: 'separator' },
-                  { label: 'Audio Output Settings...', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'settings-audio-output'); } }
+                  { label: m('menu.audio_output_settings', 'Audio Output Settings...'), click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'settings-audio-output'); } }
                 ]
-                : [{ label: 'No devices found', enabled: false }]
+                : [{ label: m('menu.no_devices_found', 'No devices found'), enabled: false }]
             },
-            { label: 'FFT Settings...', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'settings-audio-fft'); } }
+            { label: m('menu.fft_settings', 'FFT Settings...'), click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'settings-audio-fft'); } }
           ]
         },
         { type: 'separator' },
-        { label: 'Clear Thumbnail Cache', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'clear-thumbnail-cache'); } }
+        { label: m('menu.clear_thumbnail_cache', 'Clear Thumbnail Cache'), click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'clear-thumbnail-cache'); } }
       ],
     },
     // Layer / Column / Clip operate on the show editor's clip deck. The
@@ -1497,45 +1896,45 @@ function buildApplicationMenu(mode) {
     // rather than shown as dead entries.
     ...(isShowEditor ? [
       {
-        label: 'Layer',
+        label: m('menu.layer', 'Layer'),
         submenu: [
-          { label: 'Rename', click: () => act('layer-rename') },
-          { label: 'Clear Clips', click: () => act('layer-clear-clips') },
+          { label: m('menu.rename', 'Rename'), click: () => act('layer-rename') },
+          { label: m('menu.clear_clips', 'Clear Clips'), click: () => act('layer-clear-clips') },
         ],
       },
       {
-        label: 'Column',
+        label: m('menu.column', 'Column'),
         submenu: [
-          { label: 'Duplicate', click: () => act('column-duplicate') },
-          { label: 'Rename', click: () => act('column-rename') },
-          { label: 'Clear Clips', click: () => act('column-clear-clips') },
+          { label: m('menu.duplicate', 'Duplicate'), click: () => act('column-duplicate') },
+          { label: m('menu.rename', 'Rename'), click: () => act('column-rename') },
+          { label: m('menu.clear_clips', 'Clear Clips'), click: () => act('column-clear-clips') },
         ],
       },
       {
-        label: 'Clip',
+        label: m('menu.clip', 'Clip'),
         submenu: [
-          { label: 'Trigger Style', click: () => act('clip-trigger-style') },
-          { label: 'Thumbnail', click: () => act('clip-thumbnail') },
-          { label: 'Cut', click: () => act('clip-cut') },
-          { label: 'Copy', click: () => act('clip-copy') },
-          { label: 'Paste', click: () => act('clip-paste') },
-          { label: 'Rename', click: () => act('clip-rename') },
-          { label: 'Clear', click: () => act('clip-clear') },
+          { label: m('menu.trigger_style', 'Trigger Style'), click: () => act('clip-trigger-style') },
+          { label: m('menu.thumbnail', 'Thumbnail'), click: () => act('clip-thumbnail') },
+          { label: m('menu.cut', 'Cut'), click: () => act('clip-cut') },
+          { label: m('menu.copy', 'Copy'), click: () => act('clip-copy') },
+          { label: m('menu.paste', 'Paste'), click: () => act('clip-paste') },
+          { label: m('menu.rename', 'Rename'), click: () => act('clip-rename') },
+          { label: m('menu.clear', 'Clear'), click: () => act('clip-clear') },
         ],
       },
     ] : []),
     {
-      label: 'Output',
+      label: m('menu.output', 'Output'),
       submenu: [
-        { label: 'Open Output Settings', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'output-settings'); } },
-        { label: 'Processing Settings...', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'output-processing'); } },
+        { label: m('menu.open_output_settings', 'Open Output Settings'), click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'output-settings'); } },
+        { label: m('menu.processing_settings', 'Processing Settings...'), click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'output-processing'); } },
       ],
     },
     {
-      label: 'Shortcuts',
+      label: m('menu.shortcuts', 'Shortcuts'),
       submenu: [
         {
-          label: 'MIDI',
+          label: m('menu.midi', 'MIDI'),
           type: 'checkbox',
           checked: shortcutsState.midi,
           click: () => {
@@ -1546,13 +1945,13 @@ function buildApplicationMenu(mode) {
           }
         },
         {
-          label: 'MIDI Settings...',
+          label: m('menu.midi_settings', 'MIDI Settings...'),
           visible: shortcutsState.midi,
           click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'open-midi-settings'); }
         },
         { type: 'separator' },
         {
-          label: 'ArtNet',
+          label: m('menu.artnet', 'ArtNet'),
           type: 'checkbox',
           checked: shortcutsState.artnet,
           click: () => {
@@ -1563,13 +1962,13 @@ function buildApplicationMenu(mode) {
           }
         },
         {
-          label: 'ArtNet Settings...',
+          label: m('menu.artnet_settings', 'ArtNet Settings...'),
           visible: shortcutsState.artnet,
           click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'open-artnet-settings'); }
         },
         { type: 'separator' },
         {
-          label: 'OSC',
+          label: m('menu.osc', 'OSC'),
           type: 'checkbox',
           checked: shortcutsState.osc,
           click: () => {
@@ -1580,13 +1979,13 @@ function buildApplicationMenu(mode) {
           }
         },
         {
-          label: 'OSC Settings...',
+          label: m('menu.osc_settings', 'OSC Settings...'),
           visible: shortcutsState.osc,
           click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'open-osc-settings'); }
         },
         { type: 'separator' },
         {
-          label: 'Keyboard',
+          label: m('menu.keyboard', 'Keyboard'),
           type: 'checkbox',
           checked: shortcutsState.keyboard,
           click: () => {
@@ -1597,64 +1996,64 @@ function buildApplicationMenu(mode) {
           }
         },
         {
-          label: 'Keyboard Settings...',
+          label: m('menu.keyboard_settings', 'Keyboard Settings...'),
           visible: shortcutsState.keyboard,
           click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'open-keyboard-settings'); }
         },
       ],
     },
     {
-      label: 'View',
+      label: m('menu.view', 'View'),
       submenu: [
         // Predefined layouts and the thumbnail render mode describe the show
         // editor's clip deck only.
         ...(isShowEditor ? [
-          { label: 'Predefined Layouts', click: () => act('view-layouts') },
+          { label: m('menu.predefined_layouts', 'Predefined Layouts'), click: () => act('view-layouts') },
           { type: 'separator' },
         ] : []),
-        { label: 'Toggle Developer Tools', accelerator: 'CommandOrControl+Shift+I', click: () => { if (mainWindow) mainWindow.webContents.toggleDevTools(); } },
+        { label: m('menu.toggle_developer_tools', 'Toggle Developer Tools'), accelerator: 'CommandOrControl+Shift+I', click: () => { if (mainWindow) mainWindow.webContents.toggleDevTools(); } },
         {
-          label: 'Color Theme',
+          label: m('menu.color_theme', 'Color Theme'),
           submenu: [
-            { label: 'Orange', type: 'radio', checked: true, click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'set-theme-orange'); } },
-            { label: 'Yellow', type: 'radio', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'set-theme-yellow'); } },
-            { label: 'Cyan', type: 'radio', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'set-theme-cyan'); } },
-            { label: 'Light Blue', type: 'radio', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'set-theme-light-blue'); } },
-            { label: 'Blue', type: 'radio', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'set-theme-blue'); } },
-            { label: 'Magenta', type: 'radio', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'set-theme-magenta'); } },
-            { label: 'Red', type: 'radio', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'set-theme-red'); } },
-            { label: 'Green', type: 'radio', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'set-theme-green'); } },
-            { label: 'White', type: 'radio', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'set-theme-white'); } },
+            { label: m('menu.orange', 'Orange'), type: 'radio', checked: true, click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'set-theme-orange'); } },
+            { label: m('menu.yellow', 'Yellow'), type: 'radio', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'set-theme-yellow'); } },
+            { label: m('menu.cyan', 'Cyan'), type: 'radio', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'set-theme-cyan'); } },
+            { label: m('menu.light_blue', 'Light Blue'), type: 'radio', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'set-theme-light-blue'); } },
+            { label: m('menu.blue', 'Blue'), type: 'radio', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'set-theme-blue'); } },
+            { label: m('menu.magenta', 'Magenta'), type: 'radio', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'set-theme-magenta'); } },
+            { label: m('menu.red', 'Red'), type: 'radio', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'set-theme-red'); } },
+            { label: m('menu.green', 'Green'), type: 'radio', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'set-theme-green'); } },
+            { label: m('menu.white', 'White'), type: 'radio', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'set-theme-white'); } },
           ]
         },
         // Thumbnail render mode + beam display describe how the show editor
         // draws its clip-deck thumbnails and preview, not the other pages.
         ...(isShowEditor ? [
         {
-          label: 'Render Mode',
+          label: m('menu.render_mode', 'Render Mode'),
           submenu: [
-            { label: 'Thumbnail Still Frame', type: 'radio', checked: mode === 'still', click: () => { sendThumbnailModeToRenderer('still'); } },
-            { label: 'Thumbnail Live Render', type: 'radio', checked: mode === 'active', click: () => { sendThumbnailModeToRenderer('active'); } },
-            { label: 'Thumbnail Hover Render', type: 'radio', checked: mode === 'hover', click: () => { sendThumbnailModeToRenderer('hover'); } },
+            { label: m('menu.thumbnail_still_frame', 'Thumbnail Still Frame'), type: 'radio', checked: mode === 'still', click: () => { sendThumbnailModeToRenderer('still'); } },
+            { label: m('menu.thumbnail_live_render', 'Thumbnail Live Render'), type: 'radio', checked: mode === 'active', click: () => { sendThumbnailModeToRenderer('active'); } },
+            { label: m('menu.thumbnail_hover_render', 'Thumbnail Hover Render'), type: 'radio', checked: mode === 'hover', click: () => { sendThumbnailModeToRenderer('hover'); } },
             { type: 'separator' },
-            { label: 'Show Beam Effect', type: 'checkbox', checked: true, click: (menuItem) => { send('render-settings-command', { setting: 'showBeamEffect', value: menuItem.checked }); } },
+            { label: m('menu.show_beam_effect', 'Show Beam Effect'), type: 'checkbox', checked: true, click: (menuItem) => { send('render-settings-command', { setting: 'showBeamEffect', value: menuItem.checked }); } },
             { type: 'separator' },
             {
-              label: 'Display Mode',
+              label: m('menu.display_mode', 'Display Mode'),
               submenu: [
-                { label: 'Points', type: 'radio', click: () => { send('render-settings-command', { setting: 'beamRenderMode', value: 'points' }); } },
-                { label: 'Lines', type: 'radio', click: () => { send('render-settings-command', { setting: 'beamRenderMode', value: 'lines' }); } },
-                { label: 'Points & Lines', type: 'radio', checked: true, click: () => { send('render-settings-command', { setting: 'beamRenderMode', value: 'both' }); } },
+                { label: m('menu.points', 'Points'), type: 'radio', click: () => { send('render-settings-command', { setting: 'beamRenderMode', value: 'points' }); } },
+                { label: m('menu.lines', 'Lines'), type: 'radio', click: () => { send('render-settings-command', { setting: 'beamRenderMode', value: 'lines' }); } },
+                { label: m('menu.points_lines', 'Points & Lines'), type: 'radio', checked: true, click: () => { send('render-settings-command', { setting: 'beamRenderMode', value: 'both' }); } },
               ]
             },
             { type: 'separator' },
             {
-              label: 'Beam Alpha',
+              label: m('menu.beam_alpha', 'Beam Alpha'),
               submenu: [
-                { label: '0.1', type: 'radio', checked: true, click: () => { send('render-settings-command', { setting: 'beamAlpha', value: 0.1 }); } },
-                { label: '0.2', type: 'radio', click: () => { send('render-settings-command', { setting: 'beamAlpha', value: 0.2 }); } },
-                { label: '0.5', type: 'radio', click: () => { send('render-settings-command', { setting: 'beamAlpha', value: 0.5 }); } },
-                { label: '1.0', type: 'radio', click: () => { send('render-settings-command', { setting: 'beamAlpha', value: 1.0 }); } },
+                { label: m('menu.0_1', '0.1'), type: 'radio', checked: true, click: () => { send('render-settings-command', { setting: 'beamAlpha', value: 0.1 }); } },
+                { label: m('menu.0_2', '0.2'), type: 'radio', click: () => { send('render-settings-command', { setting: 'beamAlpha', value: 0.2 }); } },
+                { label: m('menu.0_5', '0.5'), type: 'radio', click: () => { send('render-settings-command', { setting: 'beamAlpha', value: 0.5 }); } },
+                { label: m('menu.1_0', '1.0'), type: 'radio', click: () => { send('render-settings-command', { setting: 'beamAlpha', value: 1.0 }); } },
               ]
             },
           ]
@@ -1663,16 +2062,16 @@ function buildApplicationMenu(mode) {
       ],
     },
     {
-      label: 'Help',
+      label: m('menu.help', 'Help'),
       submenu: [
-        { label: 'User Manual', accelerator: 'F1', click: () => act('user-manual') },
+        { label: m('menu.user_manual', 'User Manual'), accelerator: 'F1', click: () => act('user-manual') },
         { type: 'separator' },
-        { label: 'Report a Bug...', click: () => act('report-bug') },
-        { label: 'Request a Feature...', click: () => act('request-feature') },
+        { label: m('menu.report_a_bug', 'Report a Bug...'), click: () => act('report-bug') },
+        { label: m('menu.request_a_feature', 'Request a Feature...'), click: () => act('request-feature') },
         { type: 'separator' },
-        { label: 'Check for Updates...', click: () => act('check-for-updates') },
-        { label: 'Open Logs Folder', click: () => act('open-logs-folder') },
-        { label: 'Project Page on GitHub', click: () => act('open-project-page') },
+        { label: m('menu.check_for_updates', 'Check for Updates...'), click: () => act('check-for-updates') },
+        { label: m('menu.open_logs_folder', 'Open Logs Folder'), click: () => act('open-logs-folder') },
+        { label: m('menu.project_page_on_github', 'Project Page on GitHub'), click: () => act('open-project-page') },
       ],
     },
   ];
@@ -1778,11 +2177,25 @@ function createWindow() {
   });
 
   ipcMain.handle('discover-dacs', async (event, timeout, networkInterfaceIp) => {
-    return await discoverDacs(timeout, networkInterfaceIp);
+    const dacs = await discoverDacs(timeout, networkInterfaceIp);
+    // Feed the companion straight from the scan. Phones must not depend on
+    // the renderer's dacs state effect firing later (it can be missed while
+    // a project is still loading); the scan itself is the ground truth.
+    recordCompanionScanStart(dacs);
+    return dacs;
   });
 
   ipcMain.handle('get-dac-services', async (event, ip, localIp, type) => {
-    return await getDacServices(ip, localIp, 1000, type);
+    try {
+      const services = await getDacServices(ip, localIp, 1000, type);
+      recordCompanionScanServices(ip, type, services);
+      return services;
+    } catch (e) {
+      // The renderer treats an unanswered lookup as a single channel 0
+      // (dacOutputRows), so the phone must still offer that channel.
+      recordCompanionScanServices(ip, type, []);
+      throw e;
+    }
   });
 
   // DAC frame store + send loop — the renderer pushes frames at 60fps via
@@ -1797,6 +2210,7 @@ function createWindow() {
   // blank/clear loop keeps DACs responsive the instant a clip becomes active.
   let dacTargets = [];
   const DAC_SEND_INTERVAL = 1000 / 30; // 30 fps per channel (Truwave default)
+  const IDN_SEND_STAGGER_MS = 1; // spacing between channels' packets within one frame tick
   const MAX_MISSED = 5; // ~167ms without a new frame before blanking
   const SILENT_TTL_MS = 3000; // feed laser-off blank/clear frames this long, then retire the channel
 
@@ -1846,6 +2260,14 @@ function createWindow() {
       // This replaces the old "start sending once there is frame data" model —
       // the loop runs from laser-on and swaps the idle stream for the compiled
       // frame buffer the moment a clip is active.
+      // Resolve + consume frames synchronously, but stagger the actual UDP sends.
+      // Firing every channel's packet in the same microsecond (the old behaviour)
+      // bursted N datagrams at the receiver, which dropped/reordered some of
+      // them and showed up as "IDN-RT: Out of sequence (N lost/early)" and as
+      // jumped laser output on strict players. Spacing sends ~1ms apart keeps
+      // the burst inside one frame interval (33ms) while letting the receiver's
+      // socket drain between packets.
+      const pendingSends = [];
       for (const t of dacTargets) {
         // Never reopen a DAC the user just stopped (laser-off window).
         if (stoppedDacIps.has(t.ip)) continue;
@@ -1856,13 +2278,18 @@ function createWindow() {
           acc.blanked = false;
           acc.blank = null;
           acc.lastActivity = now;
-          acc.sent = acc.frame;
-          sendFrame(t.ip, t.channel, acc.frame, acc.fps || 30, t.type, acc.options);
+          const frame = acc.frame;
+          acc.sent = frame;
           acc.frame = null;
+          pendingSends.push(() => sendFrame(t.ip, t.channel, frame, acc.fps || 30, t.type, acc.options));
         } else {
-          sendIdleFrame(t.ip, t.channel, t.type, acc ? acc.options : undefined);
+          pendingSends.push(() => sendIdleFrame(t.ip, t.channel, t.type, acc ? acc.options : undefined));
         }
       }
+      pendingSends.forEach((fn, i) => {
+        if (i === 0) fn();
+        else setTimeout(fn, i * IDN_SEND_STAGGER_MS);
+      })
 
       for (const id of Object.keys(dacFrameAccumulator)) {
         // Target channels are fed above; don't double-handle them in the
@@ -1877,8 +2304,9 @@ function createWindow() {
             // holds its output via a live datagram stream, so a single packet is
             // not enough to blank cleanly — repeated blanks prevent the abrupt cut.
             if (!acc.blanked) {
-              const blank = new Float32Array(8);
+              const blank = new Float32Array(16);
               blank[6] = 1;
+              blank[14] = 1;
               acc.blank = blank;
               acc.blanked = true;
             }
@@ -1935,16 +2363,20 @@ function createWindow() {
     // Two blanked points: a discrete IDN frame needs at least two samples, and one
     // point is rejected by strict players (leaving the last real frame lit). Each
     // packet is a complete frame with a duration, so the player then holds a blank.
+    const blankTasks = [];
     for (const id of Object.keys(dacFrameAccumulator)) {
       const acc = dacFrameAccumulator[id];
       if (acc.ip !== ip) continue;
       const blank = new Float32Array(16);
       blank[6] = 1;
       blank[14] = 1;
-      sendFrame(ip, acc.channel, blank, acc.fps || 30, acc.type, acc.options);
+      blankTasks.push(() => sendFrame(ip, acc.channel, blank, acc.fps || 30, acc.type, acc.options));
       delete dacFrameAccumulator[id];
     }
-    stopSending(ip, type);
+    blankTasks.forEach((fn, i) => setTimeout(fn, i * IDN_SEND_STAGGER_MS));
+    const closeDelay = blankTasks.length ? blankTasks.length * IDN_SEND_STAGGER_MS + 5 : 0;
+    if (closeDelay) setTimeout(() => stopSending(ip, type), closeDelay);
+    else stopSending(ip, type);
   });
 
   ipcMain.handle('get-network-interfaces', async () => {
@@ -1953,18 +2385,18 @@ function createWindow() {
 
   ipcMain.on('show-layer-context-menu', (event, index) => {
     const layerContextMenu = Menu.buildFromTemplate([
-      { label: 'Rename Layer', click: () => { if (mainWindow) mainWindow.webContents.send('context-menu-action', { type: 'rename-layer', index: index }); } },
+      { label: m('menu.rename_layer', 'Rename Layer'), click: () => { if (mainWindow) mainWindow.webContents.send('context-menu-action', { type: 'rename-layer', index: index }); } },
     ]);
-    layerContextMenu.popup({ window: mainWindow });
+    popupWithFocusRestore(layerContextMenu);
   });
 
   ipcMain.on('show-layer-full-context-menu', (event, layerIndex) => {
     const layerFullContextMenu = Menu.buildFromTemplate([
       {
-        label: 'Set Thumbnail Mode',
+        label: m('menu.set_thumbnail_mode', 'Set Thumbnail Mode'),
         submenu: [
           {
-            label: 'Still Frame',
+            label: m('menu.still_frame', 'Still Frame'),
             type: 'radio',
             checked: currentThumbnailRenderMode === 'still',
             click() {
@@ -1975,7 +2407,7 @@ function createWindow() {
             }
           },
           {
-            label: 'Live Render',
+            label: m('menu.live_render', 'Live Render'),
             type: 'radio',
             checked: currentThumbnailRenderMode === 'active',
             click() {
@@ -1988,49 +2420,49 @@ function createWindow() {
         ]
       },
       { type: 'separator' },
-      { label: 'Rename', click: () => { if (mainWindow) mainWindow.webContents.send('layer-full-context-command', 'layer-rename', layerIndex); } },
-      { label: 'Clear Clips', click: () => { if (mainWindow) mainWindow.webContents.send('layer-full-context-command', 'layer-clear-clips', layerIndex); } },
+      { label: m('menu.rename', 'Rename'), click: () => { if (mainWindow) mainWindow.webContents.send('layer-full-context-command', 'layer-rename', layerIndex); } },
+      { label: m('menu.clear_clips', 'Clear Clips'), click: () => { if (mainWindow) mainWindow.webContents.send('layer-full-context-command', 'layer-clear-clips', layerIndex); } },
     ]);
-    layerFullContextMenu.popup({ window: mainWindow });
+    popupWithFocusRestore(layerFullContextMenu);
   });
 
   ipcMain.on('show-page-context-menu', (event, pageIndex) => {
     const pageContextMenu = Menu.buildFromTemplate([
-      { label: 'Clear Clips', click: () => { if (mainWindow) mainWindow.webContents.send('page-context-command', 'page-clear-clips', pageIndex); } },
+      { label: m('menu.clear_clips', 'Clear Clips'), click: () => { if (mainWindow) mainWindow.webContents.send('page-context-command', 'page-clear-clips', pageIndex); } },
       { type: 'separator' },
-      { label: 'Rename Page', click: () => { if (mainWindow) mainWindow.webContents.send('page-context-command', 'page-rename', pageIndex); } },
+      { label: m('menu.rename_page', 'Rename Page'), click: () => { if (mainWindow) mainWindow.webContents.send('page-context-command', 'page-rename', pageIndex); } },
     ]);
-    pageContextMenu.popup({ window: mainWindow });
+    popupWithFocusRestore(pageContextMenu);
   });
 
   ipcMain.on('show-column-context-menu', (event, index) => {
     const columnContextMenu = Menu.buildFromTemplate([
-      { label: 'Duplicate', click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'column-duplicate'); } },
-      { label: 'Rename Column', click: () => { if (mainWindow) mainWindow.webContents.send('context-menu-action', { type: 'rename-column', index: index }); } },
+      { label: m('menu.duplicate', 'Duplicate'), click: () => { if (mainWindow) mainWindow.webContents.send('menu-action', 'column-duplicate'); } },
+      { label: m('menu.rename_column', 'Rename Column'), click: () => { if (mainWindow) mainWindow.webContents.send('context-menu-action', { type: 'rename-column', index: index }); } },
     ]);
-    columnContextMenu.popup({ window: mainWindow });
+    popupWithFocusRestore(columnContextMenu);
   });
 
   ipcMain.on('show-clip-context-menu', (event, layerIndex, colIndex, currentTriggerStyle = 'normal') => {
     const clipContextMenu = Menu.buildFromTemplate([
-      { label: 'Update Thumbnail', click: () => { if (mainWindow) mainWindow.webContents.send('clip-context-command', 'update-thumbnail', layerIndex, colIndex); } },
-      { label: 'Export as ILDA', click: () => { if (mainWindow) mainWindow.webContents.send('clip-context-command', 'export-ilda', layerIndex, colIndex); } },
+      { label: m('menu.update_thumbnail', 'Update Thumbnail'), click: () => { if (mainWindow) mainWindow.webContents.send('clip-context-command', 'update-thumbnail', layerIndex, colIndex); } },
+      { label: m('menu.export_as_ilda', 'Export as ILDA'), click: () => { if (mainWindow) mainWindow.webContents.send('clip-context-command', 'export-ilda', layerIndex, colIndex); } },
       { type: 'separator' },
       {
-        label: 'Trigger Style',
+        label: m('menu.trigger_style', 'Trigger Style'),
         submenu: [
-          { label: 'Normal', type: 'radio', checked: currentTriggerStyle === 'normal', click: () => { if (mainWindow) mainWindow.webContents.send('clip-context-command', 'set-trigger-style-normal', layerIndex, colIndex); } },
-          { label: 'Toggle', type: 'radio', checked: currentTriggerStyle === 'toggle', click: () => { if (mainWindow) mainWindow.webContents.send('clip-context-command', 'set-trigger-style-toggle', layerIndex, colIndex); } },
-          { label: 'Flash', type: 'radio', checked: currentTriggerStyle === 'flash', click: () => { if (mainWindow) mainWindow.webContents.send('clip-context-command', 'set-trigger-style-flash', layerIndex, colIndex); }, toolTip: '⚠ Flash clips run continuously in background. Use sparingly.' },
-          { label: 'Temp', type: 'radio', checked: currentTriggerStyle === 'temp', click: () => { if (mainWindow) mainWindow.webContents.send('clip-context-command', 'set-trigger-style-temp', layerIndex, colIndex); } },
+          { label: m('menu.normal', 'Normal'), type: 'radio', checked: currentTriggerStyle === 'normal', click: () => { if (mainWindow) mainWindow.webContents.send('clip-context-command', 'set-trigger-style-normal', layerIndex, colIndex); } },
+          { label: m('menu.toggle', 'Toggle'), type: 'radio', checked: currentTriggerStyle === 'toggle', click: () => { if (mainWindow) mainWindow.webContents.send('clip-context-command', 'set-trigger-style-toggle', layerIndex, colIndex); } },
+          { label: m('menu.flash', 'Flash'), type: 'radio', checked: currentTriggerStyle === 'flash', click: () => { if (mainWindow) mainWindow.webContents.send('clip-context-command', 'set-trigger-style-flash', layerIndex, colIndex); }, toolTip: '⚠ Flash clips run continuously in background. Use sparingly.' },
+          { label: m('menu.temp', 'Temp'), type: 'radio', checked: currentTriggerStyle === 'temp', click: () => { if (mainWindow) mainWindow.webContents.send('clip-context-command', 'set-trigger-style-temp', layerIndex, colIndex); } },
         ]
       },
       { type: 'separator' },
       {
-        label: 'Set Thumbnail Mode',
+        label: m('menu.set_thumbnail_mode', 'Set Thumbnail Mode'),
         submenu: [
           {
-            label: 'Still Frame',
+            label: m('menu.still_frame', 'Still Frame'),
             type: 'radio',
             checked: currentThumbnailRenderMode === 'still',
             click() {
@@ -2041,7 +2473,7 @@ function createWindow() {
             }
           },
           {
-            label: 'Live Render',
+            label: m('menu.live_render', 'Live Render'),
             type: 'radio',
             checked: currentThumbnailRenderMode === 'active',
             click() {
@@ -2054,28 +2486,28 @@ function createWindow() {
         ]
       },
       { type: 'separator' },
-      { label: 'Cut', click: () => { if (mainWindow) mainWindow.webContents.send('clip-context-command', 'cut-clip', layerIndex, colIndex); } },
-      { label: 'Copy', click: () => { if (mainWindow) mainWindow.webContents.send('clip-context-command', 'copy-clip', layerIndex, colIndex); } },
-      { label: 'Paste', click: () => { if (mainWindow) mainWindow.webContents.send('clip-context-command', 'paste-clip', layerIndex, colIndex); } },
+      { label: m('menu.cut', 'Cut'), click: () => { if (mainWindow) mainWindow.webContents.send('clip-context-command', 'cut-clip', layerIndex, colIndex); } },
+      { label: m('menu.copy', 'Copy'), click: () => { if (mainWindow) mainWindow.webContents.send('clip-context-command', 'copy-clip', layerIndex, colIndex); } },
+      { label: m('menu.paste', 'Paste'), click: () => { if (mainWindow) mainWindow.webContents.send('clip-context-command', 'paste-clip', layerIndex, colIndex); } },
       { type: 'separator' },
-      { label: 'Rename', click: () => { if (mainWindow) mainWindow.webContents.send('clip-context-command', 'rename-clip', layerIndex, colIndex); } },
-      { label: 'Clear', click: () => { if (mainWindow) mainWindow.webContents.send('clip-context-command', 'clear-clip', layerIndex, colIndex); } },
+      { label: m('menu.rename', 'Rename'), click: () => { if (mainWindow) mainWindow.webContents.send('clip-context-command', 'rename-clip', layerIndex, colIndex); } },
+      { label: m('menu.clear', 'Clear'), click: () => { if (mainWindow) mainWindow.webContents.send('clip-context-command', 'clear-clip', layerIndex, colIndex); } },
     ]);
-    clipContextMenu.popup({ window: mainWindow });
+    popupWithFocusRestore(clipContextMenu);
   });
 
   ipcMain.on('show-column-header-clip-context-menu', (event, colIndex) => {
     const columnHeaderClipContextMenu = Menu.buildFromTemplate([
-      { label: 'Update Thumbnail', click: () => { if (mainWindow) mainWindow.webContents.send('column-header-clip-context-command', { command: 'update-thumbnail', colIndex }); } },
+      { label: m('menu.update_thumbnail', 'Update Thumbnail'), click: () => { if (mainWindow) mainWindow.webContents.send('column-header-clip-context-command', { command: 'update-thumbnail', colIndex }); } },
       { type: 'separator' },
-      { label: 'Cut', click: () => { if (mainWindow) mainWindow.webContents.send('column-header-clip-context-command', { command: 'cut-clip', colIndex }); } },
-      { label: 'Copy', click: () => { if (mainWindow) mainWindow.webContents.send('column-header-clip-context-command', { command: 'copy-clip', colIndex }); } },
-      { label: 'Paste', click: () => { if (mainWindow) mainWindow.webContents.send('column-header-clip-context-command', { command: 'paste-clip', colIndex }); } },
+      { label: m('menu.cut', 'Cut'), click: () => { if (mainWindow) mainWindow.webContents.send('column-header-clip-context-command', { command: 'cut-clip', colIndex }); } },
+      { label: m('menu.copy', 'Copy'), click: () => { if (mainWindow) mainWindow.webContents.send('column-header-clip-context-command', { command: 'copy-clip', colIndex }); } },
+      { label: m('menu.paste', 'Paste'), click: () => { if (mainWindow) mainWindow.webContents.send('column-header-clip-context-command', { command: 'paste-clip', colIndex }); } },
       { type: 'separator' },
-      { label: 'Rename', click: () => { if (mainWindow) mainWindow.webContents.send('column-header-clip-context-command', { command: 'rename-clip', colIndex }); } },
-      { label: 'Clear', click: () => { if (mainWindow) mainWindow.webContents.send('column-header-clip-context-command', { command: 'clear-column-clips', colIndex }); } },
+      { label: m('menu.rename', 'Rename'), click: () => { if (mainWindow) mainWindow.webContents.send('column-header-clip-context-command', { command: 'rename-clip', colIndex }); } },
+      { label: m('menu.clear', 'Clear'), click: () => { if (mainWindow) mainWindow.webContents.send('column-header-clip-context-command', { command: 'clear-column-clips', colIndex }); } },
     ]);
-    columnHeaderClipContextMenu.popup({ window: mainWindow });
+    popupWithFocusRestore(columnHeaderClipContextMenu);
   });
 
   ipcMain.on('set-audio-devices', (event, devices) => {
@@ -2083,7 +2515,7 @@ function createWindow() {
     buildApplicationMenu(currentThumbnailRenderMode);
   });
 
-  ipcMain.on('show-quick-assign-context-menu', (event, type, index, assignments = []) => {
+  ipcMain.on('show-quick-assign-context-menu', (event, type, index, assignments = [], momentary = false) => {
     const menuItems = [];
     if (Array.isArray(assignments) && assignments.length > 0) {
       assignments.forEach((label, linkIndex) => {
@@ -2094,12 +2526,17 @@ function createWindow() {
       });
       menuItems.push({ type: 'separator' });
     }
+    if (type === 'button') {
+      menuItems.push(
+        { label: momentary ? 'Disable Temp Trigger (hold)' : 'Enable Temp Trigger (hold)', click: () => { if (mainWindow) mainWindow.webContents.send('context-menu-action-from-main', { type: 'toggle-quick-assign-momentary', controlType: type, index: index }); } }
+      );
+    }
     menuItems.push(
-      { label: 'Reset Value', click: () => { if (mainWindow) mainWindow.webContents.send('context-menu-action-from-main', { type: 'reset-quick-assign', controlType: type, index: index }); } },
+      { label: m('menu.reset_value', 'Reset Value'), click: () => { if (mainWindow) mainWindow.webContents.send('context-menu-action-from-main', { type: 'reset-quick-assign', controlType: type, index: index }); } },
       { label: (assignments && assignments.length > 0) ? 'Clear All Assignments' : 'Clear Assignment', click: () => { if (mainWindow) mainWindow.webContents.send('context-menu-action-from-main', { type: 'clear-quick-assign', controlType: type, index: index }); } }
     );
     const quickAssignMenu = Menu.buildFromTemplate(menuItems);
-    quickAssignMenu.popup({ window: mainWindow });
+    popupWithFocusRestore(quickAssignMenu);
   });
 
   ipcMain.on('context-menu-action', (event, action) => {
@@ -2113,7 +2550,7 @@ function createWindow() {
 
   ipcMain.handle('read-file-content', async (event, filePath) => {
     try {
-      const fullPath = path.isAbsolute(filePath) ? filePath : path.join(__dirname, filePath);
+      const fullPath = await resolveExistingAssetPath(filePath);
       return await fs.promises.readFile(fullPath);
     } catch (error) {
       console.error('Failed to read file content:', error);
@@ -2123,11 +2560,28 @@ function createWindow() {
 
   ipcMain.handle('check-file-exists', async (event, filePath) => {
     try {
-      const fullPath = path.isAbsolute(filePath) ? filePath : path.join(__dirname, filePath);
+      const fullPath = await resolveExistingAssetPath(filePath);
       await fs.promises.access(fullPath, fs.constants.F_OK);
       return true;
     } catch (error) {
       return false;
+    }
+  });
+
+  ipcMain.handle('resolve-asset-path', async (event, filePath) => {
+    try {
+      return await resolveExistingAssetPath(filePath);
+    } catch {
+      return filePath;
+    }
+  });
+
+  ipcMain.handle('get-file-url', async (event, filePath) => {
+    try {
+      const fullPath = await resolveExistingAssetPath(filePath);
+      return pathToFileURL(fullPath).href;
+    } catch {
+      return null;
     }
   });
 
@@ -2142,7 +2596,7 @@ function createWindow() {
 
   ipcMain.handle('read-file-as-binary', async (event, filePath) => {
     try {
-      const fullPath = path.isAbsolute(filePath) ? filePath : path.join(__dirname, filePath);
+      const fullPath = await resolveExistingAssetPath(filePath);
       const buffer = await fs.promises.readFile(fullPath);
       return buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
     } catch (error) {
@@ -2153,7 +2607,7 @@ function createWindow() {
 
   ipcMain.handle('get-file-stats', async (event, filePath) => {
     try {
-      const fullPath = path.isAbsolute(filePath) ? filePath : path.join(__dirname, filePath);
+      const fullPath = await resolveExistingAssetPath(filePath);
       const stats = await fs.promises.stat(fullPath);
       return { size: stats.size, mtime: stats.mtimeMs };
     } catch (error) {
@@ -2185,7 +2639,7 @@ function createWindow() {
 
   ipcMain.handle('read-file-for-worker', async (event, filePath, maxBytes) => {
     try {
-      const fullPath = path.isAbsolute(filePath) ? filePath : path.join(__dirname, filePath);
+      const fullPath = await resolveExistingAssetPath(filePath);
       let buffer;
       if (maxBytes) {
         const fileHandle = await fs.promises.open(fullPath, 'r');
@@ -4530,6 +4984,13 @@ if (!gotSingleInstanceLock) {
   });
 }
 
+// Locale sync for the native application menu.
+ipcMain.handle('get-locale', () => currentLocale);
+ipcMain.on('set-locale', (event, locale) => {
+    currentLocale = TRANSLATIONS && TRANSLATIONS[locale] ? locale : 'en';
+    try { buildApplicationMenu(currentThumbnailRenderMode); } catch (e) { /* ignore */ }
+});
+
 app.whenReady().then(async () => {
   if (!gotSingleInstanceLock) return;
   startFileLog();
@@ -4568,10 +5029,15 @@ app.whenReady().then(async () => {
   });
 });
 
-app.on('window-all-closed', () => {
+app.on('window-all-closed', async () => {
   if (ndi) {
     ndi.destroyReceiver();
   }
+  // LAN companion must never outlive the app: phones would otherwise hold
+  // a PIN for a dead host. Stopped here and on explicit IPC stop.
+  try {
+    if (typeof companionServer !== 'undefined' && companionServer) await companionServer.stop();
+  } catch {}
   if (process.platform !== 'darwin') {
     app.quit();
   }

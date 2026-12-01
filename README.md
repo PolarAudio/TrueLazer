@@ -7,6 +7,10 @@ software, drawing inspiration from the intuitive workflow and extensive features
 Built with JavaScript, TrueLazer is designed to provide artists and technicians with a versatile tool for live
 ILDA mixing, generative content, and advanced laser projection.
 
+**Documentation:** the [TrueLazer wiki](https://github.com/PolarAudio/TrueLazer/wiki) is the user guide —
+getting started, the three editors, effects, outputs and DACs, MIDI/Art-Net/OSC, DAC protocols and
+troubleshooting.
+
 ## What Makes TrueLazer Special?
 
 While many software solutions exist for video mixing, TrueLazer carves its niche by focusing specifically on
@@ -45,7 +49,7 @@ software. Here's what sets us apart:
     (Loop/Once/Bounce — experimental), Audio Track.
   - Clip and World previews: render preview, beam rendering (points/lines) and scan-rate display.
 
-- **Effects System (Clip & Layer Effects)**
+- **Effects System (Clip, Layer & Master Effects)**
   - Transform: Translate, Scale, Rotate, Move (Bounce), Invert, Mirror.
   - Spatial/Point: Wave, Warp, Noise, Grow, Threshold.
   - Temporal/Channel: Delay, Chase with configurable channel order for assigned DACs.
@@ -62,6 +66,9 @@ software. Here's what sets us apart:
     Translate, Scale) keep both axes in lockstep by default — a chain icon on the second axis unlinks them.
   - **Layer Effect Speed Control:** layer effects can be timed from the global BPM, the global FPS target or a
     fixed timeline duration, so clip effects and layer effects play in sync.
+  - **Master Effects:** the Master Settings tab holds effects applied after clip and layer effects on every
+    active clip and DAC channel, so they appear in both previews and live output. Drop an effect there, then
+    drag its on/off toggle (or any parameter) onto a quick-assign button/knob to control it live.
 
 - **Generative Content System**
   - Shape generators (dots, lines, circles, text, and more) as base layers.
@@ -79,6 +86,10 @@ software. Here's what sets us apart:
 - **Control Integration**
   - MIDI mapping (pre-made & custom), HOTKEYS mapping, DMX/Artnet mapping.
   - General Settings, Output Settings and Output Processing windows, Shortcuts window.
+  - **Laser Zone Tool (phone companion)** — adjust safety zones, output area, test
+    lines, flips and dimmer from a phone/tablet on the same LAN with live laser
+    feedback, per-output edit locks and a desktop audit trail. LAN-only, PIN-gated,
+    off by default; PPS stays desktop-only. See [docs/COMPANION.md](docs/COMPANION.md).
 
 ## Editors
 
@@ -100,6 +111,26 @@ project, so a new project clears them; a `.tlo` lets one rig configuration be
 reused across shows and machines. Import **merges** — only outputs whose
 `ip:channel` address matches a currently detected DAC are updated, and entries
 with no detected output are reported rather than silently applied.
+
+### Laser Zone Tool (phone companion)
+
+Some venues put the operator nowhere near the projection, so a safety zone
+cannot be aimed from the desk. The **Laser Zone Tool** lets a phone or tablet
+on the same LAN (e.g. the internal ShowNet Wi-Fi) open a browser page served
+by the desktop app and drag zones from where the beam actually lands, with
+live laser feedback.
+
+**General Settings ▸ Laser Zone Tool (phone companion) ▸ Enable companion**
+shows a QR code, a 6-digit PIN (rotates on every enable) and the LAN link.
+No app to install. Remotely editable: safety zones, output area, zone
+outlines, test lines, flips, dimmer and name; PPS/timing stays desktop-only.
+One device edits an output at a time (10s lock, auto-release on disconnect),
+desktop edits always converge, and shrinks are flagged in the desktop audit
+list. Running is LAN-only and off by default; closing the app stops it.
+
+Full operator guide, pre-show checklist and troubleshooting:
+[docs/COMPANION.md](docs/COMPANION.md) and the
+[wiki Laser Zone Tool page](https://github.com/PolarAudio/TrueLazer/wiki/Laser-Zone-Tool).
 
 Because the editors share one window, they share one application menu and one set
 of modal dialogs:
@@ -186,9 +217,10 @@ usable, with continuous improvements to performance, DAC communication and the e
 - ☑ Project scaffolding and basic file structure are in place.
 - ☑ Initial UI components for the clip deck, layers, and controls.
 - ☒ ILDA file parsing and rendering.
-- ☒ Showbridge DAC communication protocol (reverse-engineered and implemented; the trailing
-  line/centre-arc artefact is mitigated by keeping every frame inside one data chunk —
-  `FILL_TARGET = PTS_FULL = 575`).
+- ☒ Showbridge DAC communication protocol (reverse-engineered and implemented; frames may now
+  use up to two data chunks — `PTS_MAX = 1150` points — capped by the timing budget
+  `targetPps/targetFps`; small frames are still padded to `PTS_FULL = 575`. The trailing
+  line/centre-arc artefact is avoided by the firmware's blanked virtual boundary point).
 - ☒ EtherDream DAC communication protocol (built on the `@laser-dac/*` packages), needs further adjustments.
 - ☑ IDN communication protocol re-written in JavaScript and working great with the LaserVR test application.
 
@@ -249,8 +281,8 @@ Discovered NDI sources can be dragged from the Generator Panel onto the clip gri
    - ☒ Per-output Projector Setup (Channel name, Output Transformation, Timing Target, Safety Zones, Test
      Output) per channel/DAC.
    - ☑ Audio Settings (Input and Output).
-   - ☒ General Settings (currently ILDA Parsing mode + Master Speed / Target FPS; the Thumbnail render mode
-     lives under **View ▸ Render Mode**).
+   - ☑ General Settings (ILDA Parsing mode + Master Speed / Target FPS + Laser Zone
+     Tool phone companion; the Thumbnail render mode lives under **View ▸ Render Mode**).
     - ☐ Reset Functions (DAC assignment, Slider Value, Speed Value, Clip Deck, Effects etc.).
     - ☑ Bug report feature.
 
@@ -322,9 +354,12 @@ Before you begin, ensure you have the following installed:
 - `src/ILDA-FILE-FORMAT-FILES/` — Default ILDA files for testing/development (unpacked to the chosen install
   location during installation).
 - `main/` + `main.js` + `src/preload.js` — Electron main process and IPC.
+  - `main/companion-server.cjs` + `main/companion-mdns.cjs` — Laser Zone Tool
+    LAN server (HTTP + SSE, PIN, locks, mDNS) and Bonjour announcer.
+- `src/companion/` — Phone companion web app (second Vite entry → `dist/companion/`).
 - `native/` — Native addon source for the NDI wrapper (`build-native`).
 - `patches/` — `patch-package` patches applied on `postinstall`.
-- `docs/` — Feature documentation (`SHAPE_BUILDER.md`).
+- `docs/` — Feature documentation (`SHAPE_BUILDER.md`, `USER_MANUAL.md`, `COMPANION.md`).
 - `sdk/` — DAC/SDK information: EtherDream reference code, Showbridge driver & protocol docs, NDI 6 SDK.
 - `dist/` — Vite production build output.
 - `release/` — Packaged installers.
@@ -387,6 +422,10 @@ time. Nothing is sent anywhere else.
 5. Push your branch to your forked repository.
 6. Open a Pull Request to the main branch of the original TrueLazer repository, describing your changes in
    detail.
+
+Documentation is a contribution too: the [wiki](https://github.com/PolarAudio/TrueLazer/wiki) is plain Markdown
+and can be edited directly on GitHub, or by cloning
+`https://github.com/PolarAudio/TrueLazer.wiki.git`.
 
 We appreciate your help in making TrueLazer the ultimate Laser Show Software!
 

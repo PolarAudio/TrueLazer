@@ -1,6 +1,8 @@
 import React from 'react';
+import { useTranslation } from '../i18n';
 
 const AnimationControls = ({ animSettings, onChange }) => {
+  const { t } = useTranslation();
     const { 
         direction = 'forward', 
         style = 'loop', 
@@ -81,17 +83,17 @@ const AnimationControls = ({ animSettings, onChange }) => {
             <div className="anim-row controls-row" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '5px' }}>
                      {/* Play Direction */}
                     <div className="btn-group" style={{display: 'flex', gap: '2px'}}>
-                        <button className={`speed-control-button ${direction === 'backward' ? 'active' : ''}`} onClick={() => update('direction', 'backward')} title="Backward" style={{flex:1, padding:0, fontSize:'10px'}}>
+                        <button className={`speed-control-button ${direction === 'backward' ? 'active' : ''}`} onClick={() => update('direction', 'backward')} title={t('clipPlayback.backward')} style={{flex:1, padding:0, fontSize:'10px'}}>
                             <svg width="30" height="20" viewBox="0 0 24 24" data-name="Flat Color" className="icon flat-color" transform="scale(-1 1)">
 								<path d="M17 2a1 1 0 0 0-1 1v7.08l-8.43-5.9a1 1 0 0 0-1-.07A1 1 0 0 0 6 5v14a1 1 0 0 0 .54.89A1 1 0 0 0 7 20a1 1 0 0 0 .57-.18l8.43-5.9V21a1 1 0 0 0 2 0V3a1 1 0 0 0-1-1" stroke="black"></path>
 							</svg>
                         </button>
-                        <button className={`speed-control-button ${direction === 'pause' ? 'active' : ''}`} onClick={() => update('direction', 'pause')} title="Pause" style={{flex:1, padding:0, fontSize:'10px'}}>
+                        <button className={`speed-control-button ${direction === 'pause' ? 'active' : ''}`} onClick={() => update('direction', 'pause')} title={t('clipPlayback.pause')} style={{flex:1, padding:0, fontSize:'10px'}}>
                             <svg width="25" height="20" viewBox="0 0 16 16" className="icon flat-color">
 								<path d="M3 1h3c.55 0 1 .45 1 1v12c0 .55-.45 1-1 1H3c-.55 0-1-.45-1-1V2c0-.55.45-1 1-1m7 0h3c.55 0 1 .45 1 1v12c0 .55-.45 1-1 1h-3c-.55 0-1-.45-1-1V2c0-.55.45-1 1-1m0 0"/>
 							</svg>
                         </button>
-                        <button className={`speed-control-button ${direction === 'forward' ? 'active' : ''}`} onClick={() => update('direction', 'forward')} title="Forward" style={{flex:1, padding:0, fontSize:'10px'}}>
+                        <button className={`speed-control-button ${direction === 'forward' ? 'active' : ''}`} onClick={() => update('direction', 'forward')} title={t('clipPlayback.forward')} style={{flex:1, padding:0, fontSize:'10px'}}>
                             <svg width="30" height="20" viewBox="0 0 24 24" data-name="Flat Color" className="icon flat-color">
 								<path d="M17 2a1 1 0 0 0-1 1v7.08l-8.43-5.9a1 1 0 0 0-1-.07A1 1 0 0 0 6 5v14a1 1 0 0 0 .54.89A1 1 0 0 0 7 20a1 1 0 0 0 .57-.18l8.43-5.9V21a1 1 0 0 0 2 0V3a1 1 0 0 0-1-1" stroke="black"/>
 							</svg>
@@ -99,7 +101,7 @@ const AnimationControls = ({ animSettings, onChange }) => {
                     </div>
                      {/* Play Style */}
                     <div className="btn-group" style={{display: 'flex', gap: '2px'}}>
-                        <button className={`speed-control-button ${style === 'once' ? 'active' : ''}`} onClick={() => update('style', 'once')} title="Once" style={{flex:1, padding:0, fontSize:'10px'}}>
+                        <button className={`speed-control-button ${style === 'once' ? 'active' : ''}`} onClick={() => update('style', 'once')} title={t('clipPlayback.once')} style={{flex:1, padding:0, fontSize:'10px'}}>
                             <svg width="30" height="20" viewBox="0 0 48 48" fill="none" className="icon two-color">
 								<path d="M43.8233 25.2305C43.7019 25.9889 43.5195 26.727 43.2814 27.4395 42.763 28.9914 41.9801 30.4222 40.9863 31.6785 38.4222 34.9201 34.454 37 30 37H16C9.39697 37 4 31.6785 4 25 4 18.3502 9.39624 13 16 13L44 13" stroke="black" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round" />
 								<path d="M38 7 44 13 38 19" stroke="black" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round" />
@@ -107,7 +109,7 @@ const AnimationControls = ({ animSettings, onChange }) => {
 								<path d="M24 19 21 22 19.5 23.5" stroke="var(--theme-color)" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round" />
 							</svg>
                         </button>
-                        <button className={`speed-control-button ${style === 'bounce' ? 'active' : ''}`} onClick={() => update('style', 'bounce')} title="Bounce" style={{flex:1, padding:0, fontSize:'10px'}}>
+                        <button className={`speed-control-button ${style === 'bounce' ? 'active' : ''}`} onClick={() => update('style', 'bounce')} title={t('clipPlayback.bounce')} style={{flex:1, padding:0, fontSize:'10px'}}>
 							<svg width="30" height="20" viewBox="0 0 48 48" fill="none" className="icon two-color">
 								<path d="M42 19H5.99998" stroke="black" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round" />
 								<path d="M30 7 42 19" stroke="black" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round" />
@@ -115,7 +117,7 @@ const AnimationControls = ({ animSettings, onChange }) => {
 								<path d="M6.79895 29 18.799 41" stroke="var(--theme-color)" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round" />
 							</svg>
                         </button>
-                        <button className={`speed-control-button ${style === 'loop' ? 'active' : ''}`} onClick={() => update('style', 'loop')} title="Loop" style={{flex:1, padding:0, fontSize:'10px'}}>
+                        <button className={`speed-control-button ${style === 'loop' ? 'active' : ''}`} onClick={() => update('style', 'loop')} title={t('clipPlayback.loop')} style={{flex:1, padding:0, fontSize:'10px'}}>
                             <svg width="30" height="20" viewBox="0 0 48 48" fill="none" className="icon two-color">
 								<path d="M4 25C4 18.3502 9.39624 13 16 13L44 13" stroke="black" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round" />
 								<path d="M38 7 44 13 38 19" stroke="black" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round" />
@@ -129,7 +131,7 @@ const AnimationControls = ({ animSettings, onChange }) => {
                         <button className={`speed-control-button ${syncMode === 'fps' ? 'active' : ''}`} onClick={() => update('syncMode', syncMode === 'fps' ? null : 'fps')} style={{flex:1, padding:0, fontSize:'10px'}}>F</button>
                         <button className={`speed-control-button ${syncMode === 'timeline' ? 'active' : ''}`} onClick={() => update('syncMode', syncMode === 'timeline' ? null : 'timeline')} style={{flex:1, padding:0, fontSize:'10px'}}>T</button>
                         <button className={`speed-control-button ${syncMode === 'bpm' ? 'active' : ''}`} onClick={() => update('syncMode', syncMode === 'bpm' ? null : 'bpm')} style={{flex:1, padding:0, fontSize:'10px'}}>B</button>
-                        <button className={`speed-control-button ${syncMode === 'fft' ? 'active' : ''}`} onClick={() => update('syncMode', syncMode === 'fft' ? null : 'fft')} style={{flex:1, padding:0, fontSize:'10px'}}>FFT</button>
+                        <button className={`speed-control-button ${syncMode === 'fft' ? 'active' : ''}`} onClick={() => update('syncMode', syncMode === 'fft' ? null : 'fft')} style={{flex:1, padding:0, fontSize:'10px'}}>{t('ui.fft')}</button>
                     </div>
             </div>
 
@@ -137,15 +139,15 @@ const AnimationControls = ({ animSettings, onChange }) => {
             {syncMode === 'fft' && (
                 <div className="anim-sub-settings" style={{ marginTop: '5px', padding: '2px', background: 'rgba(0,0,0,0.2)' }}>
                     <div className="control-group" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '10px' }}>
-                        <label style={{color: '#aaa', marginRight: '5px'}}>Range</label>
+                        <label style={{color: '#aaa', marginRight: '5px'}}>{t('animation.range')}</label>
                         <select 
                             value={animSettings?.fftRange || 'low'} 
                             onChange={(e) => update('fftRange', e.target.value)}
                             style={{ fontSize: '10px', background: '#333', border: '1px solid #555', color: 'white' }}
                         >
-                            <option value="low">Low</option>
-                            <option value="mid">Mid</option>
-                            <option value="high">High</option>
+                            <option value="low">{t('animation.low')}</option>
+                            <option value="mid">{t('animation.mid')}</option>
+                            <option value="high">{t('animation.high')}</option>
                         </select>
                     </div>
                 </div>
@@ -153,7 +155,7 @@ const AnimationControls = ({ animSettings, onChange }) => {
             {syncMode === 'timeline' && (
                 <div className="anim-sub-settings" style={{ marginTop: '5px', padding: '2px', background: 'rgba(0,0,0,0.2)' }}>
                     <div className="control-group" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '10px' }}>
-                        <label style={{color: '#aaa', marginRight: '5px'}}>Duration (s)</label>
+                        <label style={{color: '#aaa', marginRight: '5px'}}>{t('animation.duration')}</label>
                         <div className="value-adjuster" style={{ display: 'flex', gap: '2px' }}>
                             <button className="tiny-btn" onClick={() => adjustValue('duration', -1)}>-1</button>
                             <input 
@@ -173,7 +175,7 @@ const AnimationControls = ({ animSettings, onChange }) => {
             {syncMode === 'bpm' && (
                 <div className="anim-sub-settings" style={{ marginTop: '5px', padding: '2px', background: 'rgba(0,0,0,0.2)' }}>
                     <div className="control-group" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '10px' }}>
-                        <label style={{color: '#aaa', marginRight: '5px'}}>Beats</label>
+                        <label style={{color: '#aaa', marginRight: '5px'}}>{t('animation.beats')}</label>
                         <div className="value-adjuster" style={{ display: 'flex', gap: '2px' }}>
                             <button className="tiny-btn" onClick={() => adjustValue('beats', -1)}>-1</button>
                             <input 
@@ -193,7 +195,7 @@ const AnimationControls = ({ animSettings, onChange }) => {
             {(syncMode === 'timeline' || syncMode === 'bpm' || syncMode === 'fps') && (
                  <div className="anim-sub-settings" style={{ marginTop: '5px', padding: '2px', background: 'rgba(0,0,0,0.2)' }}>
                     <div className="control-group" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '10px' }}>
-                        <label style={{color: '#aaa', marginRight: '5px'}}>Speed</label>
+                        <label style={{color: '#aaa', marginRight: '5px'}}>{t('animation.speed')}</label>
                         <div className="value-adjuster" style={{ display: 'flex', gap: '2px' }}>
                             <button className="tiny-btn" onClick={() => adjustValue('speedMultiplier', -0.1)}>-0.1</button>
                              <input 

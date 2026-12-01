@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { useTranslation } from '../i18n';
 import { PRESET_ORDER, DEFAULT_PRESET, getPreset } from '../utils/hardwarePresets';
 import { TARGET_MODES } from '../utils/speedTarget';
 import {
@@ -7,6 +8,15 @@ import {
     matchOutputs,
     describeOutputKey,
 } from '../utils/dacOutputSettingsFile';
+import {
+    createHistory,
+    pushHistory,
+    undoHistory,
+    redoHistory,
+    cloneOutputSettings,
+    outputSettingsEqual,
+    shouldCoalesceEdit,
+} from '../utils/outputSettingsHistory';
 
 export const DEFAULT_OUTPUT_SETTINGS = Object.freeze({
   name: '',
@@ -32,6 +42,31 @@ export const DEFAULT_OUTPUT_SETTINGS = Object.freeze({
   targetFps: 0
 });
 
+// Merge a channel's stored settings over the defaults so partially stored
+// documents still render and snapshot consistently.
+const normalizeOutputSettings = (rawSettings) => ({
+    ...DEFAULT_OUTPUT_SETTINGS,
+    ...(rawSettings || {}),
+    safetyZones: Array.isArray(rawSettings?.safetyZones)
+        ? rawSettings.safetyZones
+        : [],
+    outputArea: (rawSettings?.outputArea && typeof rawSettings.outputArea === 'object')
+        ? { ...DEFAULT_OUTPUT_SETTINGS.outputArea, ...rawSettings.outputArea }
+        : { ...DEFAULT_OUTPUT_SETTINGS.outputArea }
+});
+
+// Fields whose Ctrl+Z is owned by the browser's own text editing. Ranges,
+// checkboxes and selects have no useful native undo, so the window's history
+// handles those instead.
+const isNativeTextUndoTarget = (target) => {
+    if (!target) return false;
+    if (target.isContentEditable) return true;
+    if (target.tagName === 'TEXTAREA') return true;
+    if (target.tagName !== 'INPUT') return false;
+    const type = (target.type || 'text').toLowerCase();
+    return !['range', 'checkbox', 'radio', 'button', 'color'].includes(type);
+};
+
 // Canvas component for the safety zones and output area interaction
 const OutputCanvas = ({ 
   safetyZones = [], 
@@ -52,10 +87,17 @@ const OutputCanvas = ({
   snapToGrid = false,
   showZoneOutlines = false,
   sentFramesRef,
-  channelId
+  channelId,
+  onInteractionStart,
+  onInteractionEnd
 }) => {
+  const { t } = useTranslation();
   const canvasRef = useRef(null);
   const [dragging, setDragging] = useState(null); // { type, index, handle, startX, startY, originalRect }
+  // Keep the latest callback without re-binding the global mouseup listener on
+  // every parent render during a drag.
+  const onInteractionEndRef = useRef(onInteractionEnd);
+  onInteractionEndRef.current = onInteractionEnd;
 
   const drawGrid = (ctx, width, height) => {
     ctx.strokeStyle = '#333';
@@ -90,7 +132,7 @@ const OutputCanvas = ({
     // Label the physical center (DAC cartesian 0,0) so the corner "0,0" label
     // isn't mistaken for it.
     ctx.fillStyle = '#ddd';
-    ctx.fillText('physical 0,0', width / 2 - 42, height / 2 + 14);
+    ctx.fillText(t('outputSettings.physicalZero'), width / 2 - 42, height / 2 + 14);
   };
 
   const drawRect = (ctx, rect, color, isSelected = false, isOutputArea = false) => {
@@ -209,25 +251,41 @@ const OutputCanvas = ({
     }
 
     // Draw Safety Zones ON TOP
+    // Scale mode: zones are content-relative and follow the scaled output
+    // area (same mapping as applyOutputProcessing + the laser outline),
+    // so the red fill sits over the shrunk content it actually blanks.
+    const mapZone = (zone) => {
+        if (transformationEnabled && outputArea && transformationMode === 'scale') {
+            return {
+                x: outputArea.x + zone.x * outputArea.w,
+                y: outputArea.y + zone.y * outputArea.h,
+                w: zone.w * outputArea.w,
+                h: zone.h * outputArea.h,
+            };
+        }
+        return zone;
+    };
     const zones = Array.isArray(safetyZones) ? safetyZones : [];
+    const mappedZones = zones.map(mapZone);
     zones.forEach((zone, index) => {
-      drawRect(ctx, {
-        x: zone.x * width,
-        y: zone.y * height,
-        w: zone.w * width,
-        h: zone.h * height
-      }, 'rgba(255, 0, 0, 0.3)', index === selectedZoneIndex);
+        const m = mappedZones[index];
+        drawRect(ctx, {
+          x: m.x * width,
+          y: m.y * height,
+          w: m.w * width,
+          h: m.h * height
+        }, 'rgba(255, 0, 0, 0.3)', index === selectedZoneIndex);
 
-      // Optional crisp dashed outline so the zone boundary stays visible over
-      // busy frame-trace content (and on top of the translucent fill).
-      if (showZoneOutlines) {
-        ctx.save();
-        ctx.strokeStyle = '#ff4444';
-        ctx.lineWidth = index === selectedZoneIndex ? 2.5 : 1.5;
-        ctx.setLineDash([4, 3]);
-        ctx.strokeRect(zone.x * width, zone.y * height, zone.w * width, zone.h * height);
-        ctx.restore();
-      }
+        // Optional crisp dashed outline so the zone boundary stays visible over
+        // busy frame-trace content (and on top of the translucent fill).
+        if (showZoneOutlines) {
+            ctx.save();
+            ctx.strokeStyle = '#ff4444';
+            ctx.lineWidth = index === selectedZoneIndex ? 2.5 : 1.5;
+            ctx.setLineDash([4, 3]);
+            ctx.strokeRect(m.x * width, m.y * height, m.w * width, m.h * height);
+            ctx.restore();
+        }
     });
 
     // Draw Test Line
@@ -258,7 +316,7 @@ const OutputCanvas = ({
           let segments = [[startPx, endPx]];
 
           if (zones && zones.length > 0) {
-              zones.forEach(zone => {
+              mappedZones.forEach(zone => {
                   const zY = zone.y * height;
                   const zH = zone.h * height;
                   const zX = zone.x * width;
@@ -330,7 +388,7 @@ const OutputCanvas = ({
           let segments = [[startPx, endPx]];
 
           if (zones && zones.length > 0) {
-              zones.forEach(zone => {
+              mappedZones.forEach(zone => {
                   const zY = zone.y * height;
                   const zH = zone.h * height;
                   const zX = zone.x * width;
@@ -432,17 +490,37 @@ const OutputCanvas = ({
     return x >= rect.x && x <= rect.x + rect.w && y >= rect.y && y <= rect.y + rect.h;
   };
 
+  // Scale mode: zones follow the scaled area, so hit-testing happens in
+  // content (zone) space while output-area hit-testing uses canvas space.
+  const toZoneSpace = (cx, cy) => {
+      if (transformationEnabled && outputArea && transformationMode === 'scale') {
+          return {
+              x: (cx - outputArea.x) / outputArea.w,
+              y: (cy - outputArea.y) / outputArea.h,
+          };
+      }
+      return { x: cx, y: cy };
+  };
+
   const handleMouseDown = (e) => {
     const { x, y } = getMousePos(e);
+    const z = toZoneSpace(x, y);
     
     const zones = Array.isArray(safetyZones) ? safetyZones : [];
+
+    // One drag = one undo step: the parent snapshots the channel when a drag
+    // begins and records it when the drag ends.
+    const beginDrag = (dragInfo) => {
+        setDragging(dragInfo);
+        if (onInteractionStart) onInteractionStart();
+    };
 
     // 1. PRIORITY: Check Safety Zones Handles (Selected first)
     if (selectedZoneIndex !== null && zones[selectedZoneIndex]) {
         const zone = zones[selectedZoneIndex];
-        const handle = isOverHandle(x, y, zone);
+        const handle = isOverHandle(z.x, z.y, zone);
         if (handle) {
-            setDragging({ type: 'zone', index: selectedZoneIndex, handle, startX: x, startY: y, originalRect: { ...zone } });
+            beginDrag({ type: 'zone', index: selectedZoneIndex, handle, startX: z.x, startY: z.y, originalRect: { ...zone } });
             return;
         }
     }
@@ -450,10 +528,10 @@ const OutputCanvas = ({
     // 2. PRIORITY: Check Safety Zones Body (Select/Move)
     for (let i = zones.length - 1; i >= 0; i--) {
         const zone = zones[i];
-        if (zone && isInside(x, y, zone)) {
+        if (zone && isInside(z.x, z.y, zone)) {
             onSelectZone(i);
-            const handle = isOverHandle(x, y, zone); 
-            setDragging({ type: 'zone', index: i, handle: handle || 'move', startX: x, startY: y, originalRect: { ...zone } });
+            const handle = isOverHandle(z.x, z.y, zone); 
+            beginDrag({ type: 'zone', index: i, handle: handle || 'move', startX: z.x, startY: z.y, originalRect: { ...zone } });
             return;
         }
     }
@@ -462,12 +540,12 @@ const OutputCanvas = ({
     if (transformationEnabled && outputArea) {
        const handle = isOverHandle(x, y, outputArea);
        if (handle) {
-           setDragging({ type: 'output', handle, startX: x, startY: y, originalRect: { ...outputArea } });
+           beginDrag({ type: 'output', handle, startX: x, startY: y, originalRect: { ...outputArea } });
            onSelectZone(null); 
            return;
        }
        if (isInside(x, y, outputArea)) {
-           setDragging({ type: 'output', handle: 'move', startX: x, startY: y, originalRect: { ...outputArea } });
+           beginDrag({ type: 'output', handle: 'move', startX: x, startY: y, originalRect: { ...outputArea } });
            onSelectZone(null); 
            return;
        }
@@ -486,9 +564,10 @@ const OutputCanvas = ({
     if (!dragging) return;
     const { x, y } = getMousePos(e);
     
-    // Calculate raw delta
-    const dx = x - dragging.startX;
-    const dy = y - dragging.startY;
+    // Zone drags live in content space under scale; output drags in canvas space.
+    const cur = dragging.type === 'zone' ? toZoneSpace(x, y) : { x, y };
+    const dx = cur.x - dragging.startX;
+    const dy = cur.y - dragging.startY;
     
     const updateRect = (original, handle, dx, dy) => {
         let r = { ...original };
@@ -535,8 +614,29 @@ const OutputCanvas = ({
   };
 
   const handleMouseUp = () => {
+    const wasDragging = !!dragging;
     setDragging(null);
+    // Always report the end: the parent handler is idempotent and this clears
+    // an open history transaction even if its mouseup was lost to the window.
+    if (wasDragging && onInteractionEndRef.current) onInteractionEndRef.current();
   };
+
+  // A drag that is released outside the canvas (or after the window loses
+  // focus) must still close its history transaction, otherwise the next edits
+  // would be folded into it.
+  useEffect(() => {
+    if (!dragging) return undefined;
+    const end = () => {
+      setDragging(null);
+      if (onInteractionEndRef.current) onInteractionEndRef.current();
+    };
+    window.addEventListener('mouseup', end);
+    window.addEventListener('blur', end);
+    return () => {
+      window.removeEventListener('mouseup', end);
+      window.removeEventListener('blur', end);
+    };
+  }, [dragging]);
 
   return (
     <div className="output-canvas-container" style={{ width: '100%', height: '100%' }}>
@@ -556,6 +656,7 @@ const OutputCanvas = ({
 };
 
 const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUpdateDacSettings, sentFramesRef, initialOutputId = null }) => {
+  const { t } = useTranslation();
   const [selectedOutputId, setSelectedOutputId] = useState(initialOutputId);
   const [selectedZoneIndex, setSelectedZoneIndex] = useState(null);
   const [gridSize, setGridSize] = useState(20);
@@ -569,12 +670,24 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
   const [fileStatus, setFileStatus] = useState(null);
   const fileStatusTimerRef = useRef(null);
 
+  // Per-channel undo history. The window applies settings live, so a snapshot
+  // is taken before each change; drags are recorded once via the canvas
+  // interaction callbacks instead of on every mouse move.
+  const historyRef = useRef(new Map());
+  const presentRef = useRef({});
+  const lastEditRef = useRef({ key: null, time: 0 });
+  const dragSnapshotRef = useRef(null);
+  const undoRef = useRef(() => {});
+  const redoRef = useRef(() => {});
+  const [, setHistoryTick] = useState(0);
+  const bumpHistory = () => setHistoryTick((v) => v + 1);
+
   const handleSave = () => {
       const payload = dacSettings;
       if (window.electronAPI && window.electronAPI.saveDacOutputSettings) {
           window.electronAPI.saveDacOutputSettings(payload);
       }
-      setSaveStatus('Saved');
+      setSaveStatus('saved');
       if (saveStatusTimerRef.current) clearTimeout(saveStatusTimerRef.current);
       saveStatusTimerRef.current = setTimeout(() => setSaveStatus(null), 2000);
   };
@@ -623,33 +736,189 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
     }
   }, [outputs, selectedOutputId]);
 
+  // History belongs to a single visit to the window: reopening it must not let
+  // Ctrl+Z restore settings from a session the user has already left.
+  useEffect(() => {
+    if (show) return;
+    historyRef.current.clear();
+    presentRef.current = {};
+    lastEditRef.current = { key: null, time: 0 };
+    dragSnapshotRef.current = null;
+  }, [show]);
+
+  // Keep the snapshot cache in step with settings the window did not write
+  // (project load, settings imported elsewhere). Such a replacement invalidates
+  // stored snapshots, so drop that channel's history.
+  useEffect(() => {
+    if (!show || !selectedOutputId) return;
+    const incoming = cloneOutputSettings(normalizeOutputSettings(dacSettings?.[selectedOutputId]));
+    const cached = presentRef.current[selectedOutputId];
+    if (cached && outputSettingsEqual(cached, incoming)) return;
+
+    presentRef.current[selectedOutputId] = incoming;
+    if (cached) {
+        historyRef.current.delete(selectedOutputId);
+        bumpHistory();
+    }
+  }, [show, selectedOutputId, dacSettings]);
+
+  // Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y) while the window is open. Capture phase
+  // so the Timeline's own Ctrl+Z cannot undo a show edit behind the modal.
+  useEffect(() => {
+    if (!show) return undefined;
+
+    const onKeyDown = (event) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+      const key = (event.key || '').toLowerCase();
+      const code = event.code || '';
+      const isZ = key === 'z' || code === 'KeyZ';
+      const isY = key === 'y' || code === 'KeyY';
+      const wantsUndo = isZ && !event.shiftKey;
+      const wantsRedo = (isZ && event.shiftKey) || isY;
+      if (!wantsUndo && !wantsRedo) return;
+      // Leave Ctrl+Z to the browser inside text fields; it already undoes
+      // typing there and still reports the change through onChange.
+      if (isNativeTextUndoTarget(event.target)) return;
+
+      event.preventDefault();
+      event.stopPropagation();
+      if (wantsRedo) redoRef.current();
+      else undoRef.current();
+    };
+
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [show]);
+
   if (!show) return null;
 
   // Get current settings merged over defaults, guaranteeing safetyZones is always an Array
   // even if the stored settings for this channel are partial or missing fields.
   const rawSettings = (selectedOutputId && dacSettings) ? dacSettings[selectedOutputId] : null;
-  const currentSettings = {
-      ...DEFAULT_OUTPUT_SETTINGS,
-      ...(rawSettings || {}),
-      safetyZones: Array.isArray(rawSettings?.safetyZones)
-          ? rawSettings.safetyZones
-          : [],
-      outputArea: (rawSettings?.outputArea && typeof rawSettings.outputArea === 'object')
-          ? { ...DEFAULT_OUTPUT_SETTINGS.outputArea, ...rawSettings.outputArea }
-          : { ...DEFAULT_OUTPUT_SETTINGS.outputArea }
+  const currentSettings = normalizeOutputSettings(rawSettings);
+
+  const historyFor = (channelId) => {
+      if (!historyRef.current.has(channelId)) {
+          historyRef.current.set(channelId, createHistory());
+      }
+      return historyRef.current.get(channelId);
   };
 
-  const updateCurrentSettings = (updates) => {
-      if (!selectedOutputId) return;
-      if (onUpdateDacSettings) {
-          onUpdateDacSettings(selectedOutputId, { ...currentSettings, ...updates });
-      }
+  const readPresent = (channelId) => {
+      const cached = presentRef.current[channelId];
+      if (cached) return cached;
+      const seeded = cloneOutputSettings(normalizeOutputSettings(dacSettings?.[channelId]));
+      presentRef.current[channelId] = seeded;
+      return seeded;
   };
+
+  const applySettings = (channelId, settings) => {
+      if (!channelId || !onUpdateDacSettings) return;
+      const next = cloneOutputSettings(settings);
+      presentRef.current[channelId] = next;
+      onUpdateDacSettings(channelId, next);
+  };
+
+  const recordHistory = (channelId, snapshot, options = {}) => {
+      const fieldKey = options.coalesce === false
+          ? null
+          : `${channelId}|${options.coalesceKey || 'settings'}`;
+      const now = Date.now();
+
+      if (shouldCoalesceEdit(lastEditRef.current, fieldKey, now)) {
+          lastEditRef.current = { key: fieldKey, time: now };
+          return false;
+      }
+
+      const changed = pushHistory(historyFor(channelId), snapshot);
+      lastEditRef.current = { key: fieldKey, time: now };
+      return changed;
+  };
+
+  const updateCurrentSettings = (updates, options = {}) => {
+      if (!selectedOutputId) return;
+      const channelId = selectedOutputId;
+      const before = readPresent(channelId);
+      const next = { ...before, ...updates };
+      if (outputSettingsEqual(before, next)) return;
+
+      // A drag records one transaction in handleDragEnd instead of an entry per
+      // mouse move. The flag comes from the canvas callbacks explicitly, so a
+      // lost transaction can never suppress later edits.
+      const changed = options.duringDrag ? false : recordHistory(channelId, before, {
+          ...options,
+          coalesceKey: options.coalesceKey || Object.keys(updates).sort().join('|'),
+      });
+      applySettings(channelId, next);
+      if (changed) bumpHistory();
+  };
+
+  // A drag updates the settings on every mouse move. Snapshot once at the
+  // start and record it as a single undo step when the drag ends.
+  const handleDragStart = () => {
+      if (!selectedOutputId) return;
+      dragSnapshotRef.current = {
+          channelId: selectedOutputId,
+          settings: cloneOutputSettings(readPresent(selectedOutputId)),
+      };
+  };
+
+  const handleDragEnd = () => {
+      const transaction = dragSnapshotRef.current;
+      dragSnapshotRef.current = null;
+      if (!transaction) return;
+
+      const current = readPresent(transaction.channelId);
+      if (outputSettingsEqual(transaction.settings, current)) return;
+
+      lastEditRef.current = { key: null, time: 0 };
+      pushHistory(historyFor(transaction.channelId), transaction.settings);
+      bumpHistory();
+  };
+
+  const clampSelectedZone = (settings) => {
+      const count = Array.isArray(settings?.safetyZones) ? settings.safetyZones.length : 0;
+      setSelectedZoneIndex((current) => {
+          if (current === null) return null;
+          if (count === 0) return null;
+          return Math.min(current, count - 1);
+      });
+  };
+
+  const undo = () => {
+      if (!selectedOutputId) return;
+      const previous = undoHistory(historyFor(selectedOutputId), readPresent(selectedOutputId));
+      if (!previous) return;
+
+      lastEditRef.current = { key: null, time: 0 };
+      applySettings(selectedOutputId, previous);
+      clampSelectedZone(previous);
+      bumpHistory();
+  };
+
+  const redo = () => {
+      if (!selectedOutputId) return;
+      const next = redoHistory(historyFor(selectedOutputId), readPresent(selectedOutputId));
+      if (!next) return;
+
+      lastEditRef.current = { key: null, time: 0 };
+      applySettings(selectedOutputId, next);
+      clampSelectedZone(next);
+      bumpHistory();
+  };
+
+  // Handlers handed to the capture-phase listener above.
+  undoRef.current = undo;
+  redoRef.current = redo;
+
+  const selectedHistory = selectedOutputId ? historyRef.current.get(selectedOutputId) : null;
+  const canUndo = !!(selectedHistory && selectedHistory.undo.length > 0);
+  const canRedo = !!(selectedHistory && selectedHistory.redo.length > 0);
 
   const handleAddZone = () => {
       const newZone = { x: 0.4, y: 0.4, w: 0.2, h: 0.2 };
       const currentZones = Array.isArray(currentSettings.safetyZones) ? currentSettings.safetyZones : [];
-      updateCurrentSettings({ safetyZones: [...currentZones, newZone] });
+      updateCurrentSettings({ safetyZones: [...currentZones, newZone] }, { coalesce: false });
       setSelectedZoneIndex(currentZones.length);
   };
 
@@ -657,12 +926,12 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
       if (selectedZoneIndex === null) return;
       const currentZones = Array.isArray(currentSettings.safetyZones) ? currentSettings.safetyZones : [];
       const newZones = currentZones.filter((_, i) => i !== selectedZoneIndex);
-      updateCurrentSettings({ safetyZones: newZones });
+      updateCurrentSettings({ safetyZones: newZones }, { coalesce: false });
       setSelectedZoneIndex(null);
   };
 
   const handleClearZones = () => {
-      updateCurrentSettings({ safetyZones: [] });
+      updateCurrentSettings({ safetyZones: [] }, { coalesce: false });
       setSelectedZoneIndex(null);
   };
 
@@ -670,7 +939,7 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
       const currentZones = Array.isArray(currentSettings.safetyZones) ? currentSettings.safetyZones : [];
       const newZones = [...currentZones];
       newZones[index] = rect;
-      updateCurrentSettings({ safetyZones: newZones });
+      updateCurrentSettings({ safetyZones: newZones }, { duringDrag: true });
   };
 
   // --- Standalone Output Settings file (.tlo) ---
@@ -689,13 +958,13 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
       if (!api?.exportDacOutputSettings) return;
       const count = Object.keys(dacSettings || {}).length;
       if (count === 0) {
-          showFileStatus('Nothing to export — no output settings saved yet.');
+          showFileStatus(t('outputSettings.nothingToExport'));
           return;
       }
       const result = await api.exportDacOutputSettings(buildOutputSettingsFile(dacSettings));
       if (!result || result.canceled) return;
-      if (result.success) showFileStatus(`Exported ${count} output setting${count === 1 ? '' : 's'}.`);
-      else showFileStatus(`Export failed: ${result.error || 'unknown error'}`);
+      if (result.success) showFileStatus(t(count === 1 ? 'outputSettings.exportedOne' : 'outputSettings.exportedMany', { count }));
+      else showFileStatus(t('outputSettings.exportFailed', { error: result.error || t('outputSettings.unknownError') }));
   };
 
   const handleImportFile = async () => {
@@ -704,49 +973,55 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
       const result = await api.importDacOutputSettings();
       if (!result || result.canceled) return;
       if (!result.success) {
-          showFileStatus(`Import failed: ${result.error || 'could not read the file'}`);
+          showFileStatus(t('outputSettings.importFailed', { error: result.error || t('outputSettings.couldNotReadFile') }));
           return;
       }
       const parsed = parseOutputSettingsFile(result.data);
       if (!parsed.ok) {
-          showFileStatus(`Import failed: ${parsed.error}`);
+          showFileStatus(t('outputSettings.importFailed', { error: parsed.error }));
           return;
       }
       if (outputs.length === 0) {
-          showFileStatus('Import failed: no DAC outputs are currently detected.');
+          showFileStatus(t('outputSettings.importNoOutputs'));
           return;
       }
       const { matched, unmatched } = matchOutputs(parsed.outputs, outputs.map((o) => o.id));
       const matchedCount = Object.keys(matched).length;
       if (matchedCount === 0) {
           showFileStatus(
-              `Import: nothing matched. No detected output is at ${unmatched.slice(0, 3).map(describeOutputKey).join(', ')}` +
-              (unmatched.length > 3 ? ` (+${unmatched.length - 3} more)` : '') + '.'
+              t('outputSettings.importNothingMatched', { list: unmatched.slice(0, 3).map(describeOutputKey).join(', ') }) +
+              (unmatched.length > 3 ? t('outputSettings.importMore', { count: unmatched.length - 3 }) : '') + '.'
           );
           return;
       }
-      const parts = [`Apply ${matchedCount} output setting${matchedCount === 1 ? '' : 's'}?`];
+      const parts = [t(matchedCount === 1 ? 'outputSettings.applyOne' : 'outputSettings.applyMany', { count: matchedCount })];
       if (unmatched.length) {
           parts.push(
-              `\n\n${unmatched.length} entry/entries in the file do not match a detected output and will be skipped:\n` +
+              '\n\n' + t(unmatched.length === 1 ? 'outputSettings.skippedOne' : 'outputSettings.skippedMany', { count: unmatched.length }) + '\n' +
               unmatched.slice(0, 5).map((k) => `  · ${describeOutputKey(k)}`).join('\n') +
-              (unmatched.length > 5 ? `\n  …and ${unmatched.length - 5} more` : '')
+              (unmatched.length > 5 ? '\n  ' + t('outputSettings.andMore', { count: unmatched.length - 5 }) : '')
           );
       }
-      parts.push('\n\nThis overwrites the current settings for the matched outputs.');
+      parts.push('\n\n' + t('outputSettings.overwriteNotice'));
       if (!window.confirm(parts.join(''))) return;
 
       // Merge rather than replace: outputs absent from the file are left alone.
       const next = { ...dacSettings };
       for (const [id, settings] of Object.entries(matched)) {
+          const before = readPresent(id);
           next[id] = settings;
-          onUpdateDacSettings(id, settings);
+          applySettings(id, settings);
+          if (!outputSettingsEqual(before, settings)) {
+              pushHistory(historyFor(id), before);
+          }
       }
+      lastEditRef.current = { key: null, time: 0 };
+      bumpHistory();
       // Persist the merged result so it survives a restart.
       api.saveDacOutputSettings?.(next);
       showFileStatus(
-          `Imported ${matchedCount} setting${matchedCount === 1 ? '' : 's'}` +
-          (unmatched.length ? `, skipped ${unmatched.length} unmatched.` : '.')
+          t(matchedCount === 1 ? 'outputSettings.importedOne' : 'outputSettings.importedMany', { count: matchedCount }) +
+          (unmatched.length ? t('outputSettings.skippedSuffix', { count: unmatched.length }) : '.')
       );
   };
 
@@ -754,19 +1029,21 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
     <div className="output-settings-modal-overlay">
       <div className="output-settings-modal-content">
         <div className="output-settings-header">
-          <h2>Output Settings</h2>
+          <h2>{t('outputSettings.title')}</h2>
           <div className="output-settings-header-actions">
-            {saveStatus && <span className="output-settings-save-status">{saveStatus}</span>}
-            <button className="save-btn" onClick={handleSave}>Save Output Settings</button>
+            {saveStatus && <span className="output-settings-save-status">{t('outputSettings.' + saveStatus)}</span>}
+            <button className="save-btn" onClick={undo} disabled={!canUndo} title={t('outputSettings.undoTitle')}>{t('common.undo')}</button>
+            <button className="save-btn" onClick={redo} disabled={!canRedo} title={t('outputSettings.redoTitle')}>{t('common.redo')}</button>
+            <button className="save-btn" onClick={handleSave}>{t('outputSettings.save')}</button>
             <button className="save-btn" onClick={handleExportFile}
-                title="Write these settings to a .tlo file so they can be loaded into any project or machine">
-              Export…
+                title={t('outputSettings.exportTitle')}>
+              {t('outputSettings.export')}
             </button>
             <button className="save-btn" onClick={handleImportFile}
-                title="Load settings from a .tlo file. Only outputs whose address matches a detected DAC are updated.">
-              Import…
+                title={t('outputSettings.importTitle')}>
+              {t('outputSettings.import')}
             </button>
-            <button className="close-btn" onClick={onClose}>Close</button>
+            <button className="close-btn" onClick={onClose}>{t('common.close')}</button>
           </div>
         </div>
         {fileStatus && <div className="output-settings-file-status">{fileStatus}</div>}
@@ -775,9 +1052,9 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
           {/* Left Column: Output List */}
           <div className="output-settings-col">
             <div className="settings-group">
-                <h4>Available Outputs</h4>
+                <h4>{t('outputSettings.availableOutputs')}</h4>
                 <ul className="dac-list">
-                    {outputs.length === 0 ? <li style={{color:'#666', fontStyle:'italic'}}>No Outputs detected</li> : null}
+                    {outputs.length === 0 ? <li style={{color:'#666', fontStyle:'italic'}}>{t('outputSettings.noOutputs')}</li> : null}
                     {outputs.map((out) => (
                         <li 
                             key={out.id} 
@@ -798,19 +1075,19 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
           {/* Middle Column: Canvas */}
           <div className="output-settings-col canvas-col">
             <div className="canvas-toolbar">
-                <button className="tool-btn" onClick={handleAddZone} title="Add Safety Zone">
+                <button className="tool-btn" onClick={handleAddZone} title={t('outputSettings.addSafetyZone')}>
 					<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" className="bi bi-plus-square" viewBox="0 0 16 16">
 						<path d="M14 1a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1zM2 0a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V2a2 2 0 0 0-2-2z"/>
 						<path d="M8 4a.5.5 0 0 1 .5.5v3h3a.5.5 0 0 1 0 1h-3v3a.5.5 0 0 1-1 0v-3h-3a.5.5 0 0 1 0-1h3v-3A.5.5 0 0 1 8 4"/>
 					</svg>
 				</button>
-                <button className={`tool-btn ${currentSettings.transformationEnabled ? 'active' : ''}`} onClick={() => updateCurrentSettings({ transformationEnabled: !currentSettings.transformationEnabled })} title="Toggle Output Transformation">
+                <button className={`tool-btn ${currentSettings.transformationEnabled ? 'active' : ''}`} onClick={() => updateCurrentSettings({ transformationEnabled: !currentSettings.transformationEnabled })} title={t('outputSettings.toggleTransformation')}>
 					<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" className="bi bi-border-outer" viewBox="0 0 16 16">
 						<path d="M7.5 1.906v.938h1v-.938zm0 1.875v.938h1V3.78h-1zm0 1.875v.938h1v-.938zM1.906 8.5h.938v-1h-.938zm1.875 0h.938v-1H3.78v1zm1.875 0h.938v-1h-.938zm2.813 0v-.031H8.5V7.53h-.031V7.5H7.53v.031H7.5v.938h.031V8.5zm.937 0h.938v-1h-.938zm1.875 0h.938v-1h-.938zm1.875 0h.938v-1h-.938zM7.5 9.406v.938h1v-.938zm0 1.875v.938h1v-.938zm0 1.875v.938h1v-.938z"/>
 						<path d="M0 0v16h16V0zm1 1h14v14H1z"/>
 					</svg>
 				</button>
-                <button className={`tool-btn ${currentSettings.testLineEnabled ? 'active' : ''}`} onClick={() => updateCurrentSettings({ testLineEnabled: !currentSettings.testLineEnabled })} title="Toggle Test Line">
+                <button className={`tool-btn ${currentSettings.testLineEnabled ? 'active' : ''}`} onClick={() => updateCurrentSettings({ testLineEnabled: !currentSettings.testLineEnabled })} title={t('outputSettings.toggleTestLine')}>
 					<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" className="bi bi-eye" viewBox="0 0 16 16">
 						<path d="M16 8s-3-5.5-8-5.5S0 8 0 8s3 5.5 8 5.5S16 8 16 8M1.173 8a13 13 0 0 1 1.66-2.043C4.12 4.668 5.88 3.5 8 3.5s3.879 1.168 5.168 2.457A13 13 0 0 1 14.828 8q-.086.13-.195.288c-.335.48-.83 1.12-1.465 1.755C11.879 11.332 10.119 12.5 8 12.5s-3.879-1.168-5.168-2.457A13 13 0 0 1 1.172 8z"/>
 						<path d="M8 5.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5M4.5 8a3.5 3.5 0 1 1 7 0 3.5 3.5 0 0 1-7 0"/>
@@ -819,7 +1096,7 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
                 
                 <span style={{width: 1, background: '#555', margin: '0 5px'}}></span>
                 
-                <button className={`tool-btn ${currentSettings.zoneOutlineEnabled ? 'active' : ''}`} onClick={() => updateCurrentSettings({ zoneOutlineEnabled: !currentSettings.zoneOutlineEnabled })} title="Toggle Zone Outlines (canvas + laser)">
+                <button className={`tool-btn ${currentSettings.zoneOutlineEnabled ? 'active' : ''}`} onClick={() => updateCurrentSettings({ zoneOutlineEnabled: !currentSettings.zoneOutlineEnabled })} title={t('outputSettings.toggleZoneOutlines')}>
 					<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" className="bi bi-square-dashed" viewBox="0 0 16 16">
 						<path d="M5.466 1.17q.262.001.533.03h.004a1 1 0 0 1 .031.253V2.5a.5.5 0 0 1-1 0v-1a.5.5 0 0 1 .432-.33ZM7.5 1q.251.005.5.022a.5.5 0 0 1 .028.672l-.031.468a.5.5 0 0 1-1-.055v-1A.5.5 0 0 1 7.5 1ZM10.5 1.15a.5.5 0 0 1 .297.368l.03.201a.5.5 0 0 1-.97.179l-.032-.201a.5.5 0 0 1 .464-.58q.105-.006.211.033ZM15 10.5a.5.5 0 0 1-.478.5l-.371.02a.5.5 0 0 1 .044-.999l.37-.02a.5.5 0 0 1 .435.499ZM15 7.6a.5.5 0 0 1-.48.5l-.36.018a.5.5 0 0 1 .044-1l.36-.02a.5.5 0 0 1 .436.501ZM15 4.65a.5.5 0 0 1-.478.5l-.374.02a.5.5 0 0 1 .044-.998l.374-.02a.5.5 0 0 1 .434.498ZM8.5 4.5a.5.5 0 0 1 .5.5V5a.5.5 0 0 1-.969.147A.5.5 0 0 1 8 5a.5.5 0 0 1 .5-.5ZM12.5 1.7a.5.5 0 0 1 .474.615l-.38 1.751a.5.5 0 0 1-.968-.246l.38-1.75a.5.5 0 0 1 .494-.37ZM14.828 4.6a.5.5 0 0 1 .162.56l-.723 1.7a.5.5 0 0 1-.922-.388l.724-1.7a.5.5 0 0 1 .68-.246.5.5 0 0 1 .08-.057ZM14.828 7.6a.5.5 0 0 1 .16.562l-.715 1.66a.5.5 0 1 1-.924-.382l.715-1.66a.5.5 0 0 1 .599-.288.5.5 0 0 1 .165.108ZM14.828 10.6a.5.5 0 0 1 .158.565l-.697 1.62a.5.5 0 1 1-.93-.372l.698-1.62a.5.5 0 0 1 .854.135.5.5 0 0 1 .083-.327ZM12.5 14.3a.5.5 0 0 1-.46.355l-1.852.097a.5.5 0 0 1 .058-.998l1.84-.096a.5.5 0 0 1 .414.642ZM7.76 14.61a.5.5 0 0 1 .1-.95l2.006-.105a.5.5 0 0 1 .056.999l-2.006.105a.5.5 0 0 1-.156.947ZM4.5 14.7a.5.5 0 0 1-.464.33l-1.724.09a.5.5 0 0 1-.018-1l1.724-.09a.5.5 0 0 1 .486.67ZM1.5 13.82a.5.5 0 0 1-.46-.577l.216-1.73a.5.5 0 0 1 .984.176l-.18 1.44a.5.5 0 0 1-.56.69ZM1.172 7.6a.5.5 0 0 1 .503.53l-.02.4a.5.5 0 0 1-1-.053l.02-.4a.5.5 0 0 1 .497-.477ZM5.5 1.17a.5.5 0 0 1 .465.337l.088.31a.5.5 0 0 1-.94.339l-.088-.31A.5.5 0 0 1 5.5 1.17ZM10.5 14.8a.5.5 0 0 1-.465.337l-.088.31a.5.5 0 0 1-.94-.339l.088-.31a.5.5 0 0 1 .94.002ZM1.17 4.65a.5.5 0 0 1 .5-.48l.37.03a.5.5 0 0 1-.044.998l-.37-.03a.5.5 0 0 1-.456-.518ZM3.9 1.5a.5.5 0 0 1-.252.63l-.5.24a.5.5 0 0 1-.447-.894l.498-.24a.5.5 0 0 1 .401.264Z"/>
 						<path d="M2 1h2a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1Zm0 4h2a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Zm0 4h2a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1v-2a1 1 0 0 1 1-1Zm4-8h2a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1Zm0 4h2a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Zm0 4h2a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-2a1 1 0 0 1 1-1Zm4-8h2a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1h-2a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1Zm0 4h2a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1h-2a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Zm0 4h2a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1h-2a1 1 0 0 1-1-1v-2a1 1 0 0 1 1-1Z"/>
@@ -828,14 +1105,14 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
                 
                 <span style={{width: 1, background: '#555', margin: '0 5px'}}></span>
                 
-                <button className={`tool-btn ${snapToGrid ? 'active' : ''}`} onClick={() => setSnapToGrid(!snapToGrid)} title="Snap to Grid">
+                <button className={`tool-btn ${snapToGrid ? 'active' : ''}`} onClick={() => setSnapToGrid(!snapToGrid)} title={t('outputSettings.snapToGrid')}>
 					<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" className="bi bi-magnet-fill" viewBox="0 0 16 16">
 						<path d="M15 12h-4v3h4zM5 12H1v3h4zM0 8a8 8 0 1 1 16 0v8h-6V8a2 2 0 1 0-4 0v8H0z"/>
 					</svg>
 				</button>
                 
                 <div style={{display:'flex', alignItems:'center', gap:5, marginLeft:5}}>
-                    <span style={{fontSize:10, color:'#aaa'}}>Grid:</span>
+                    <span style={{fontSize:10, color:'#aaa'}}>{t('outputSettings.grid')}</span>
                     <input type="number" min="5" max="100" value={gridSize} onChange={(e) => setGridSize(parseInt(e.target.value))} className="param-number-input" style={{width:40}} />
                 </div>
             </div>
@@ -851,7 +1128,7 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
                 flipX={currentSettings.flipX}
                 flipY={currentSettings.flipY}
                 onUpdateSafetyZones={handleUpdateZone}
-                onUpdateOutputArea={(rect) => updateCurrentSettings({ outputArea: rect })}
+                onUpdateOutputArea={(rect) => updateCurrentSettings({ outputArea: rect }, { duringDrag: true })}
                 selectedZoneIndex={selectedZoneIndex}
                 onSelectZone={setSelectedZoneIndex}
                 gridSize={gridSize}
@@ -859,6 +1136,8 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
                 showZoneOutlines={!!currentSettings.zoneOutlineEnabled}
                 sentFramesRef={sentFramesRef}
                 channelId={selectedOutputId}
+                onInteractionStart={handleDragStart}
+                onInteractionEnd={handleDragEnd}
             />
           </div>
 
@@ -867,9 +1146,9 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
              {selectedOutputId ? (
                  <>
                     <div className="settings-group">
-                        <h4>Channel</h4>
+                        <h4>{t('outputSettings.channel')}</h4>
                         <div className="control-row" style={{marginBottom: 5}}>
-                            <label style={{flex: 1}}>Name</label>
+                            <label style={{flex: 1}}>{t('outputSettings.name')}</label>
                             <input
                                 type="text"
                                 className="param-text-input"
@@ -880,54 +1159,54 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
                             />
                         </div>
                         <p className="info-text" style={{ fontSize: '9px', color: '#666', margin: '2px 0 0' }}>
-                            Custom name shown everywhere this channel appears (main list, channel list, dimmers, effect routing). Leave empty for the default.
+                            {t('outputSettings.nameHelp')}
                         </p>
                     </div>
 
                     <div className="settings-group">
-                        <h4>Output Transformation</h4>
+                        <h4>{t('outputSettings.transformation')}</h4>
                         <div className="control-row" style={{marginBottom:10}}>
-                             <label style={{flex:1}}>Enable Editing</label>
+                             <label style={{flex:1}}>{t('outputSettings.enableEditing')}</label>
                              <input type="checkbox" checked={currentSettings.transformationEnabled} onChange={(e) => updateCurrentSettings({ transformationEnabled: e.target.checked })} />
                         </div>
                         <div className="control-row" style={{marginBottom:10}}>
-                             <label style={{flex:1}}>Flip X</label>
+                             <label style={{flex:1}}>{t('outputSettings.flipX')}</label>
                              <input type="checkbox" checked={currentSettings.flipX || false} onChange={(e) => updateCurrentSettings({ flipX: e.target.checked })} />
                         </div>
                         <div className="control-row" style={{marginBottom:10}}>
-                             <label style={{flex:1}}>Flip Y</label>
+                             <label style={{flex:1}}>{t('outputSettings.flipY')}</label>
                              <input type="checkbox" checked={currentSettings.flipY || false} onChange={(e) => updateCurrentSettings({ flipY: e.target.checked })} />
                         </div>
                         {currentSettings.transformationEnabled && (
                             <div className="control-row">
-                                <label style={{flex:1}}>Mode</label>
+                                <label style={{flex:1}}>{t('outputSettings.mode')}</label>
                                 <select 
                                     className="param-select"
                                     value={currentSettings.transformationMode} 
                                     onChange={(e) => updateCurrentSettings({ transformationMode: e.target.value })}
                                 >
-                                    <option value="crop">Crop</option>
-                                    <option value="scale">Scale</option>
+                                    <option value="crop">{t('outputSettings.modeCrop')}</option>
+                                    <option value="scale">{t('outputSettings.modeScale')}</option>
                                 </select>
                             </div>
                         )}
                     </div>
 
                     <div className="settings-group">
-                        <h4>Timing Target</h4>
+                        <h4>{t('outputSettings.timingTarget')}</h4>
                         <div className="control-row" style={{marginBottom:10}}>
-                            <label style={{flex:1}}>Target Mode</label>
+                            <label style={{flex:1}}>{t('outputSettings.targetMode')}</label>
                             <select
                                 className="param-select"
                                 value={currentSettings.targetMode || TARGET_MODES.VAR_FPS_FIXED_PPS}
                                 onChange={(e) => updateCurrentSettings({ targetMode: e.target.value })}
                             >
-                                <option value={TARGET_MODES.VAR_FPS_FIXED_PPS}>Variable FPS → Fixed PPS</option>
-                                <option value={TARGET_MODES.VAR_PPS_FIXED_FPS}>Variable PPS → Fixed FPS</option>
+                                <option value={TARGET_MODES.VAR_FPS_FIXED_PPS}>{t('outputSettings.varFpsFixedPps')}</option>
+                                <option value={TARGET_MODES.VAR_PPS_FIXED_FPS}>{t('outputSettings.varPpsFixedFps')}</option>
                             </select>
                         </div>
                         <div className="control-row" style={{marginBottom:10}}>
-                            <label style={{flex:1}}>Hardware Preset</label>
+                            <label style={{flex:1}}>{t('outputSettings.hardwarePreset')}</label>
                             <select
                                 className="param-select"
                                 value={currentSettings.ppsPreset || DEFAULT_PRESET}
@@ -939,11 +1218,11 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
                             </select>
                         </div>
                         <p className="info-text" style={{ fontSize: '9px', color: '#666', margin: '6px 0' }}>
-                            Target PPS: {getPreset(currentSettings.ppsPreset || DEFAULT_PRESET).targetPps.toLocaleString()} pps
-                            ({(currentSettings.ppsPreset || DEFAULT_PRESET) === 'slow' ? '15-20k' : (currentSettings.ppsPreset || DEFAULT_PRESET) === 'fast' ? '35k+' : '25-35k'} band)
+                            {t('outputSettings.targetPpsLine', { pps: getPreset(currentSettings.ppsPreset || DEFAULT_PRESET).targetPps.toLocaleString(), band:
+                            (currentSettings.ppsPreset || DEFAULT_PRESET) === 'slow' ? '15-20k' : (currentSettings.ppsPreset || DEFAULT_PRESET) === 'fast' ? '35k+' : '25-35k' })}
                         </p>
                         <div className="control-row" style={{marginBottom:10}}>
-                            <label style={{flex:1}}>PPS Override</label>
+                            <label style={{flex:1}}>{t('outputSettings.ppsOverride')}</label>
                             <input
                                 type="number"
                                 min="0" max="120000" step="1000"
@@ -953,7 +1232,7 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
                             />
                         </div>
                         <div className="control-row" style={{marginBottom:10}}>
-                            <label style={{flex:1}}>Target FPS</label>
+                            <label style={{flex:1}}>{t('outputSettings.targetFps')}</label>
                             <input
                                 type="number"
                                 min="1" max="360" step="1"
@@ -961,57 +1240,56 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
                                 onChange={(e) => updateCurrentSettings({ targetFps: parseInt(e.target.value) || 0 })}
                                 style={{ width: '85px', fontSize: '11px' }}
                             />
-                            <span style={{ fontSize: '9px', color: '#888' }}>0 = use UI rate</span>
+                            <span style={{ fontSize: '9px', color: '#888' }}>{t('outputSettings.zeroUseUiRate')}</span>
                         </div>
                         <p className="info-text" style={{ fontSize: '9px', color: '#666', marginTop: '6px' }}>
-                            Per-channel PPS/FPS target. When unset (0/empty), the UI main-thread
-                            values are used for frame-buffer construction.
+                            {t('outputSettings.timingHelp')}
                         </p>
                     </div>
 
                     <div className="settings-group">
-                        <h4>Safety Zones</h4>
+                        <h4>{t('outputSettings.safetyZones')}</h4>
                         <div className="control-row" style={{justifyContent: 'space-between', marginBottom: 5}}>
-                            <label style={{flex:1}}>Zone Outlines</label>
-                            <input type="checkbox" checked={!!currentSettings.zoneOutlineEnabled} onChange={(e) => updateCurrentSettings({ zoneOutlineEnabled: e.target.checked })} title="Show zone boundaries on canvas and on the laser" />
+                            <label style={{flex:1}}>{t('outputSettings.zoneOutlines')}</label>
+                            <input type="checkbox" checked={!!currentSettings.zoneOutlineEnabled} onChange={(e) => updateCurrentSettings({ zoneOutlineEnabled: e.target.checked })} title={t('outputSettings.zoneOutlinesTitle')} />
                         </div>
                         <div className="control-row" style={{justifyContent: 'space-between', marginBottom: 5}}>
-                            <button className="small-btn" onClick={handleAddZone}>Add New</button>
-                            <button className="small-btn clear" onClick={handleClearZones}>Clear All</button>
+                            <button className="small-btn" onClick={handleAddZone}>{t('outputSettings.addNew')}</button>
+                            <button className="small-btn clear" onClick={handleClearZones}>{t('outputSettings.clearAll')}</button>
                         </div>
                         <div className="zone-list">
                             {(currentSettings.safetyZones || []).map((z, i) => (
                                 <div key={i} className={`zone-item ${selectedZoneIndex === i ? 'selected' : ''}`} onClick={() => setSelectedZoneIndex(i)}>
-                                    <span>Zone {i + 1}</span>
+                                    <span>{t('outputSettings.zoneN', { index: i + 1 })}</span>
                                     <button className="delete-zone-btn" onClick={(e) => {
                                         e.stopPropagation();
                                         if (selectedZoneIndex === i) setSelectedZoneIndex(null);
                                         const currentZones = Array.isArray(currentSettings.safetyZones) ? currentSettings.safetyZones : [];
                                         const nz = currentZones.filter((_, idx) => idx !== i);
-                                        updateCurrentSettings({ safetyZones: nz });
+                                        updateCurrentSettings({ safetyZones: nz }, { coalesce: false });
                                     }}>×</button>
                                 </div>
                             ))}
                         </div>
                         {selectedZoneIndex !== null && (
                             <div style={{marginTop: 10, borderTop:'1px solid #333', paddingTop:5}}>
-                                <label>Selected Zone Properties</label>
+                                <label>{t('outputSettings.selectedZoneProperties')}</label>
                                 <div style={{fontSize:'0.8em', color:'#aaa'}}>
-                                    Select and drag zone on canvas to resize.
+                                    {t('outputSettings.zoneResizeHint')}
                                 </div>
                             </div>
                         )}
                     </div>
 
                     <div className="settings-group">
-                        <h4>Test Output</h4>
+                        <h4>{t('outputSettings.testOutput')}</h4>
                         <div className="control-row" style={{marginBottom:10}}>
-                            <label style={{flex:1}}>Horizontal Test Line</label>
+                            <label style={{flex:1}}>{t('outputSettings.horizontalTestLine')}</label>
                              <input type="checkbox" checked={currentSettings.testLineEnabled} onChange={(e) => updateCurrentSettings({ testLineEnabled: e.target.checked })} />
                         </div>
                         {currentSettings.testLineEnabled && (
                             <div className="control-row">
-                                <label>Y Position</label>
+                                <label>{t('outputSettings.yPosition')}</label>
                                 <input 
                                     type="range" 
                                     min="0" max="1" step="0.01" 
@@ -1023,7 +1301,7 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
                         )}
                         {currentSettings.testLineEnabled && (
                             <div className="control-row">
-                                <label>Center Shift X</label>
+                                <label>{t('outputSettings.centerShiftX')}</label>
                                 <input 
                                     type="range" 
                                     min="-0.1" max="0.1" step="0.001" 
@@ -1035,12 +1313,12 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
                             </div>
                         )}
                         <div className="control-row" style={{marginBottom:10}}>
-                            <label style={{flex:1}}>Vertical Test Line</label>
+                            <label style={{flex:1}}>{t('outputSettings.verticalTestLine')}</label>
                              <input type="checkbox" checked={currentSettings.verticalTestLineEnabled ?? false} onChange={(e) => updateCurrentSettings({ verticalTestLineEnabled: e.target.checked })} />
                         </div>
                         {(currentSettings.verticalTestLineEnabled ?? false) && (
                             <div className="control-row">
-                                <label>X Position</label>
+                                <label>{t('outputSettings.xPosition')}</label>
                                 <input 
                                     type="range" 
                                     min="0" max="1" step="0.01" 
@@ -1052,7 +1330,7 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
                         )}
                         {(currentSettings.verticalTestLineEnabled ?? false) && (
                             <div className="control-row">
-                                <label>Center Shift Y</label>
+                                <label>{t('outputSettings.centerShiftY')}</label>
                                 <input 
                                     type="range" 
                                     min="-0.1" max="0.1" step="0.001" 
@@ -1064,7 +1342,7 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
                             </div>
                         )}
                         <div className="control-row" style={{marginBottom:10, marginTop:5}}>
-                            <label style={{flex:1}}>End Lag Comp</label>
+                            <label style={{flex:1}}>{t('outputSettings.endLagComp')}</label>
                             <input 
                                 type="range" 
                                 min="-0.1" max="0.1" step="0.001" 
@@ -1075,7 +1353,7 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
                             <span style={{width:42, textAlign:'right', fontSize:'0.8em', color:'#aaa'}}>{currentSettings.testLineLagCompEnd !== undefined ? currentSettings.testLineLagCompEnd : (currentSettings.testLineLagComp ?? 0)}</span>
                         </div>
                         <div className="control-row" style={{marginBottom:5}}>
-                            <label style={{flex:1}}>Start Lag Comp</label>
+                            <label style={{flex:1}}>{t('outputSettings.startLagComp')}</label>
                             <input 
                                 type="range" 
                                 min="-0.1" max="0.1" step="0.001" 
@@ -1088,7 +1366,7 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
                     </div>
                  </>
              ) : (
-                 <div style={{padding:20, textAlign:'center', color:'#666'}}>Select an Output to configure settings</div>
+                 <div style={{padding:20, textAlign:'center', color:'#666'}}>{t('outputSettings.selectOutput')}</div>
              )}
           </div>
         </div>

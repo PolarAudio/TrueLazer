@@ -147,6 +147,8 @@ OpenIDN-Laser-DAC-Framework-main
 /sdk/LFI_Player_V1.3.2
 /sdk/LFI_Player_V1.3.2_Source
 /sdk/OpenIDN-Laser-DAC-Framework
+/sdk/Truwave SDK Files
+/sdk/laser-dac-master
 src/fonts/vgafix.fon
 Showbridge_Showtower_Requirements.md
 
@@ -172,6 +174,3 @@ src/trueLazer.png
 /sdk/Laser_DAC_Library_SDK_2.1
 src/new edits.txt
 /sdk/Packet Capture
-gemini.md
-/sdk/ReleaseToCustomer
-/sdk/Truwave SDK Files/showbridge

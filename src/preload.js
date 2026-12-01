@@ -39,15 +39,22 @@ contextBridge.exposeInMainWorld(
     ipcRenderer.on('menu-action', listener);
     return () => ipcRenderer.removeListener('menu-action', listener);
   },
+  setLocale: (locale) => ipcRenderer.send('set-locale', locale),
+  getLocale: () => ipcRenderer.invoke('get-locale'),
   showLayerContextMenu: (index) => ipcRenderer.send('show-layer-context-menu', index),
   showLayerFullContextMenu: (index) => ipcRenderer.send('show-layer-full-context-menu', index),
   showColumnContextMenu: (index) => ipcRenderer.send('show-column-context-menu', index),
   showClipContextMenu: (...args) => ipcRenderer.send('show-clip-context-menu', ...args),
   showColumnHeaderClipContextMenu: (colIndex) => ipcRenderer.send('show-column-header-clip-context-menu', colIndex),
-  showQuickAssignContextMenu: (type, index, assignments = []) => ipcRenderer.send('show-quick-assign-context-menu', type, index, assignments),
-  sendContextMenuAction: (action) => ipcRenderer.send('context-menu-action', action), onContextMenuActionFromMain: (callback) => {
-    ipcRenderer.on('context-menu-action-from-main', (event, action) => callback(action));
-    return () => ipcRenderer.removeListener('context-menu-action-from-main', callback);
+  showQuickAssignContextMenu: (type, index, assignments = [], momentary = false) => ipcRenderer.send('show-quick-assign-context-menu', type, index, assignments, momentary),
+  sendContextMenuAction: (action) => ipcRenderer.send('context-menu-action', action),
+  onContextMenuActionFromMain: (callback) => {
+    // Keep the wrapper: removing `callback` would never match the function
+    // actually registered with ipcRenderer. Leaked listeners make non-idempotent
+    // actions (like toggling a quick button's temp mode) fire multiple times.
+    const listener = (event, action) => callback(action);
+    ipcRenderer.on('context-menu-action-from-main', listener);
+    return () => ipcRenderer.removeListener('context-menu-action-from-main', listener);
   },
   onClipContextMenuCommand: (callback) => {
     const listener = (event, ...args) => callback(...args);
@@ -79,6 +86,8 @@ contextBridge.exposeInMainWorld(
   readIldFiles: (directoryPath) => ipcRenderer.invoke('read-ild-files', directoryPath),
   getDefaultIldFiles: () => ipcRenderer.invoke('get-default-ild-files'),
   checkFileExists: (filePath) => ipcRenderer.invoke('check-file-exists', filePath),
+  resolveAssetPath: (filePath) => ipcRenderer.invoke('resolve-asset-path', filePath),
+  getFileUrl: (filePath) => ipcRenderer.invoke('get-file-url', filePath),
   readFileContent: (filePath) => ipcRenderer.invoke('read-file-content', filePath),
   readFileAsBinary: (filePath) => ipcRenderer.invoke('read-file-as-binary', filePath),
   getFileStats: (filePath) => ipcRenderer.invoke('get-file-stats', filePath),
@@ -88,8 +97,9 @@ contextBridge.exposeInMainWorld(
   toggleOutputSettingsWindow: () => ipcRenderer.send('toggle-output-settings-window'),
   // New IPC functions for thumbnail mode synchronization
   onUpdateThumbnailRenderMode: (callback) => { // Listener for main process to renderer
-    ipcRenderer.on('update-thumbnail-render-mode', (event, mode) => callback(mode));
-    return () => ipcRenderer.removeListener('update-thumbnail-render-mode', callback);
+    const listener = (event, mode) => callback(mode);
+    ipcRenderer.on('update-thumbnail-render-mode', listener);
+    return () => ipcRenderer.removeListener('update-thumbnail-render-mode', listener);
   },
   sendRendererThumbnailModeChanged: (mode) => ipcRenderer.send('renderer-thumbnail-mode-changed', mode), // Renderer to main for mode changes
   onRequestRendererThumbnailMode: (callback) => { // Listener for main process requesting mode from renderer
@@ -99,12 +109,32 @@ contextBridge.exposeInMainWorld(
   // Settings
   getAllSettings: () => ipcRenderer.invoke('get-all-settings'),
   setRenderSettings: (settings) => ipcRenderer.invoke('set-render-settings', settings),
+  getShowbridgeChunkStagger: () => ipcRenderer.invoke('get-showbridge-chunk-stagger'),
+  setShowbridgeChunkStagger: (ms) => ipcRenderer.invoke('set-showbridge-chunk-stagger', ms),
+  getShowbridgeLeadIn: () => ipcRenderer.invoke('get-showbridge-lead-in'),
+  setShowbridgeLeadIn: (v) => ipcRenderer.invoke('set-showbridge-lead-in', v),
+  getShowbridgeHoldCount: () => ipcRenderer.invoke('get-showbridge-hold-count'),
+  setShowbridgeHoldCount: (v) => ipcRenderer.invoke('set-showbridge-hold-count', v),
+  getShowbridgeCloseThreshold: () => ipcRenderer.invoke('get-showbridge-close-threshold'),
+  setShowbridgeCloseThreshold: (v) => ipcRenderer.invoke('set-showbridge-close-threshold', v),
+  getShowbridgeInterpStep: () => ipcRenderer.invoke('get-showbridge-interp-step'),
+  setShowbridgeInterpStep: (v) => ipcRenderer.invoke('set-showbridge-interp-step', v),
+  getShowbridgePps: () => ipcRenderer.invoke('get-showbridge-pps'),
+  setShowbridgePps: (v) => ipcRenderer.invoke('set-showbridge-pps', v),
   setFftSettings: (settings) => ipcRenderer.invoke('set-fft-settings', settings),
   setSelectedAudioInput: (deviceId) => ipcRenderer.invoke('set-selected-audio-input', deviceId),
   setTheme: (theme) => ipcRenderer.invoke('set-theme', theme),
   setThumbnailRenderMode: (mode) => ipcRenderer.invoke('set-thumbnail-render-mode', mode),
   setSelectedDac: (dac) => ipcRenderer.invoke('set-selected-dac', dac),
   saveDacOutputSettings: (settings) => ipcRenderer.invoke('set-dac-output-settings', settings),
+  // Companion (Laser Zone Tool) — Step 3: LAN server toggle + status (PIN + URL).
+  // Off by default; the Settings UI (Step 3) will drive these.
+  companionStart: () => ipcRenderer.invoke('companion-start'),
+  companionStop: () => ipcRenderer.invoke('companion-stop'),
+  companionStatus: () => ipcRenderer.invoke('companion-status'),
+  companionSetAvailable: (keys) => ipcRenderer.invoke('companion-set-available', { keys }),
+  companionRotatePin: () => ipcRenderer.invoke('companion-rotate-pin'),
+  companionQr: (address) => ipcRenderer.invoke('companion-qr', { address }),
   getDacGroups: () => ipcRenderer.invoke('get-dac-groups'),
   saveDacGroups: (groups) => ipcRenderer.invoke('save-dac-groups', groups),
   getPresets: (type, subType) => ipcRenderer.invoke('get-presets', type, subType),
@@ -150,6 +180,7 @@ contextBridge.exposeInMainWorld(
   importMappings: (type) => ipcRenderer.invoke('import-mappings', type),
   saveTimelineProject: (data, defaultName, forceDialog) => ipcRenderer.invoke('save-timeline-project', data, defaultName, forceDialog),
   openTimelineProject: () => ipcRenderer.invoke('open-timeline-project'),
+  exportTimelineProject: (data) => ipcRenderer.invoke('export-timeline-project', data),
   saveShapeProject: (data, defaultName, forceDialog) => ipcRenderer.invoke('save-shape-project', data, defaultName, forceDialog),
   openShapeProject: () => ipcRenderer.invoke('open-shape-project'),
   // Output Settings as a standalone `.tlo` document, so one configuration can be

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { useTranslation } from '../i18n';
 import { generatorDefinitions } from '../utils/generatorDefinitions';
 import CollapsiblePanel from './CollapsiblePanel';
 import RangeSlider from './RangeSlider';
@@ -7,6 +8,7 @@ import AnimationControls from './AnimationControls';
 import { PresetSelector } from './PresetSelector';
 
 const GeneratorParameter = ({ control, value, onChange, syncSettings, onSetParamSync, layerIndex, colIndex, progressRef, workerId, generatorId, clipDuration, bpm, getFftLevels, uiState, onUpdateUiState }) => {
+    const { t } = useTranslation();
     const [hovered, setHovered] = useState(false);
 
     const paramKey = `${generatorId}.${control.id}`;
@@ -58,7 +60,7 @@ const GeneratorParameter = ({ control, value, onChange, syncSettings, onSetParam
                 onDragStart={handleDragStart}
                 className="param-label"
                 style={{fontSize: '11px', color: '#aaa', cursor: 'grab'}}
-              >{control.label}</label>
+>{t(`ui.${control.label.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')}`)}</label>
             </div>
 
             <div className="control-row" style={{ display: 'grid', gridTemplateColumns: '20px 1fr 50px', gap: '5px', alignItems: 'center' }}>
@@ -70,7 +72,7 @@ const GeneratorParameter = ({ control, value, onChange, syncSettings, onSetParam
                         background: 'none', border: 'none', color: '#666', cursor: 'pointer', padding: 0, fontSize: '14px'
                     }}
                     onClick={() => setExpanded(!expanded)}
-                    title="Animate"
+                    title={t('generator.animate')}
                 >
 					⚙
 				</button>
@@ -167,12 +169,13 @@ const GeneratorParameter = ({ control, value, onChange, syncSettings, onSetParam
 };
 
 const GeneratorSettingsPanel = ({ selectedGeneratorId, selectedGeneratorParams, onParameterChange, syncSettings = {}, onSetParamSync, layerIndex, colIndex, progressRef, workerId, clipDuration, bpm, getFftLevels, uiState, onUpdateUiState, onRegisterPreset }) => {
+  const { t } = useTranslation();
   const [systemFonts, setSystemFonts] = useState([]);
   const [projectFonts, setProjectFonts] = useState([]);
   const [loadingSystemFonts, setLoadingSystemFonts] = useState(false);
 
   if (!selectedGeneratorId) {
-    return <div className="generator-settings-panel">No generator selected.</div>;
+    return <div className="generator-settings-panel">{t('ui.no_generator_selected')}</div>;
   }
 
   const generatorDefinition = generatorDefinitions.find(def => def.id === selectedGeneratorId);
@@ -239,7 +242,7 @@ const GeneratorSettingsPanel = ({ selectedGeneratorId, selectedGeneratorParams, 
 
   return (
     <CollapsiblePanel 
-        title={`${generatorDefinition.name} Settings`}
+        title={`${t(`generator.${generatorDefinition.id}.name`)} Settings`}
         isCollapsed={!!collapsedPanels['generator']}
         onToggle={handleToggle}
     >
@@ -274,7 +277,7 @@ const GeneratorSettingsPanel = ({ selectedGeneratorId, selectedGeneratorParams, 
               
               return (
                 <div key={control.id} className="param-editor">
-                    <label className="param-label">{control.label}</label>
+                    <label className="param-label">{t(`ui.${control.label.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')}`)}</label>
                     <div className="font-selector-container">
                         <select 
                             className="param-select"
@@ -282,29 +285,29 @@ const GeneratorSettingsPanel = ({ selectedGeneratorId, selectedGeneratorParams, 
                             value={currentFont}
                         >
                             {projectFonts.length > 0 ? (
-                                <optgroup label="Project Fonts">
+                                <optgroup label={t('ui.project_fonts')}>
                                     {projectFonts.map(f => (
                                         <option key={f.path} value={f.path}>{f.name}</option>
                                     ))}
                                 </optgroup>
                             ) : (
-                                <optgroup label="Default Fonts">
-                                     <option value="src/fonts/Geometr415 Blk BT Black.ttf">Geometr415</option>
+                                <optgroup label={t('ui.default_fonts')}>
+                                     <option value="src/fonts/Geometr415 Blk BT Black.ttf">{t('ui.geometr415')}</option>
                                 </optgroup>
                             )}
                             
                             {systemFonts.length > 0 ? (
-                                <optgroup label="System Fonts">
+                                <optgroup label={t('ui.system_fonts')}>
                                     {systemFonts.map(f => (
                                         <option key={f.path} value={f.path}>{f.name}</option>
                                     ))}
                                 </optgroup>
                             ) : (
-                                <option value="load-system">{loadingSystemFonts ? 'Loading...' : 'Load System Fonts...'}</option>
+                                <option value="load-system">{loadingSystemFonts ? t('common.loading') : t('generator.loadSystemFonts')}</option>
                             )}
                             
-                            <optgroup label="Actions">
-                                <option value="browse">Browse File...</option>
+                            <optgroup label={t('ui.actions')}>
+                                <option value="browse">{t('common.browse')} File...</option>
                             </optgroup>
                         </select>
                         <span className="font-path-tiny" title={currentFont}>{currentFont.split(/[\\/]/).pop()}</span>

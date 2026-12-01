@@ -9,6 +9,7 @@ import EffectPanel from './components/EffectPanel';
 import DacPanel from './components/DacPanel';
 import ClipSettingsPanel from './components/ClipSettingsPanel';
 import LayerSettingsPanel from './components/LayerSettingsPanel'; // Add this
+import MasterSettingsPanel from './components/MasterSettingsPanel';
 import NotificationPopup from './components/NotificationPopup';
 import IldaPlayer from './components/IldaPlayer';
 import WorldPreview from './components/WorldPreview';
@@ -53,21 +54,29 @@ import { KeyboardProvider, useKeyboard } from './contexts/KeyboardContext'; // A
 import MidiMappingOverlay from './components/MidiMappingOverlay'; // Add this
 import GlobalQuickAssigns from './components/GlobalQuickAssigns'; // Add this
 import { applyEffects, applyOutputProcessing, applyOutputProcessingWithDwell, resolveParam, calculateAnimPhase } from './utils/effects';
+import { scopeMasterEffects } from './utils/masterEffects';
 import { optimizePoints } from './utils/optimizer';
 import { resampleFrameToStep, DEFAULT_MAX_STEP } from './utils/pointResample';
+import { reduceFramePoints } from './utils/pointReducer';
 import { DEFAULT_PRESET, getPreset, OPT_DEFAULTS, resolvePointBudget } from './utils/hardwarePresets';
 import { effectDefinitions } from './utils/effectDefinitions';
 import { THEME_COLORS } from './utils/midiColors';
 import { sendNote } from './utils/midi';
 import { generateCircle, generateSquare, generateLine, generateStar, generateText, generateSinewave } from './utils/generators'; // Import generator functions
 import { throttle, debounce } from './utils/throttle';
+import { normalizeToObjectPoints, dropOffCanvasPoints } from './utils/ilda-writer';
 import { advanceDjProgress, linkedClipDurationSec, makeLinkFromDeck } from './utils/djLinkTracks';
+import { dacOutputRows } from './utils/dacDiscovery';
+import { resolveClipDacs } from './utils/dacRouting';
 import { useDjLinkClipTransport } from './hooks/useDjLinkClipTransport';
+import { useTranslation } from './i18n';
+import { translate } from './i18n/translate';
+import { TRANSLATIONS } from './i18n/translations';
 
 const generateId = () => Math.random().toString(36).substr(2, 9);
 
 // Resolve the real-time duration (seconds) that layer effects animate over from
-// the layer's "Effect Speed Control" settings. Returns null when disabled so
+// the layer's t('ui.effect_speed_control') settings. Returns null when disabled so
 // callers fall back to the clip's own timing.
 function resolveLayerEffectDuration(effectSpeed, bpm, fps, totalFrames) {
     if (!effectSpeed || !effectSpeed.mode) return null;
@@ -218,6 +227,9 @@ const getInitialState = (initialSettings) => ({
     layerSolos: Array(5).fill(false), // Add layer solos
     layerEffectSpeeds: Array(5).fill(null), // Per-layer effect speed control (null = follow clip timing)
     layerSyncSettings: Array(5).fill({}), // Per-layer effect param speed sync (F/T/B/FFT)
+    masterEffects: initialSettings?.masterEffects ?? [],
+    masterSyncSettings: initialSettings?.masterSyncSettings ?? {},
+    masterUiState: {},
     masterIntensity: 1, // Add this
     globalBlackout: false, // Add global blackout
     selectedLayerIndex: null,
@@ -257,7 +269,7 @@ const getInitialState = (initialSettings) => ({
     projectPresets: initialSettings?.projectPresets ?? {}, // Add projectPresets for portability
     quickAssigns: {
         knobs: Array(8).fill(null).map(() => ({ value: 0, label: null, link: null, links: [] })),
-        buttons: Array(8).fill(null).map(() => ({ value: false, label: null, link: null, links: [] }))
+        buttons: Array(8).fill(null).map(() => ({ value: false, momentary: false, label: null, link: null, links: [] }))
     },
 });
 
@@ -497,6 +509,30 @@ function reducer(state, action) {
             }
             return { ...state, layerEffects: newLayerEffects };
         }
+        case 'ADD_MASTER_EFFECT': {
+            const newMasterEffects = [...(state.masterEffects || [])];
+            const newEffectInstance = {
+                ...action.payload.effect,
+                instanceId: action.payload.effect.instanceId || generateId(),
+                params: { ...action.payload.effect.defaultParams }
+            };
+            newMasterEffects.push(newEffectInstance);
+            return { ...state, masterEffects: newMasterEffects };
+        }
+        case 'REMOVE_MASTER_EFFECT': {
+            const newMasterEffects = [...(state.masterEffects || [])];
+            newMasterEffects.splice(action.payload.effectIndex, 1);
+            return { ...state, masterEffects: newMasterEffects };
+        }
+        case 'UPDATE_MASTER_EFFECT_PARAM': {
+            const newMasterEffects = [...(state.masterEffects || [])];
+            if (newMasterEffects[action.payload.effectIndex]) {
+                const effect = { ...newMasterEffects[action.payload.effectIndex] };
+                effect.params = { ...effect.params, [action.payload.paramName]: action.payload.value };
+                newMasterEffects[action.payload.effectIndex] = effect;
+            }
+            return { ...state, masterEffects: newMasterEffects };
+        }
         case 'ADD_CLIP_EFFECT': {
             const pageIdx = state.activePageId;
             const newClipContentsWithEffect = [...state.clipContents];
@@ -698,6 +734,9 @@ function reducer(state, action) {
             newLayerUiStates[layerIndex] = mergeUiState(newLayerUiStates[layerIndex], uiState);
             return { ...state, layerUiStates: newLayerUiStates };
         }
+        case 'UPDATE_MASTER_UI_STATE': {
+            return { ...state, masterUiState: mergeUiState(state.masterUiState, action.payload?.uiState) };
+        }
         case 'SET_LAYER_EFFECT_SPEED': {
             const { layerIndex, settings } = action.payload;
             const newLayerEffectSpeeds = [...state.layerEffectSpeeds];
@@ -730,6 +769,17 @@ function reducer(state, action) {
                 [paramId]: nextSyncValue
             };
             return { ...state, layerSyncSettings: newLayerSyncSettings };
+        }
+        case 'SET_MASTER_PARAM_SYNC': {
+            const { paramId, syncMode } = action.payload;
+            const currentSync = state.masterSyncSettings || {};
+            let nextSyncValue;
+            if (typeof syncMode === 'string') {
+                nextSyncValue = currentSync[paramId] === syncMode ? null : syncMode;
+            } else {
+                nextSyncValue = syncMode;
+            }
+            return { ...state, masterSyncSettings: { ...currentSync, [paramId]: nextSyncValue } };
         }
         case 'REMOVE_CLIP_EFFECT': {
             const pageIdx = state.activePageId;
@@ -1328,9 +1378,10 @@ function reducer(state, action) {
                 buttons: [...state.quickAssigns.buttons]
             };
             const collection = type === 'knob' ? 'knobs' : 'buttons';
+            const control = newAssigns[collection][index];
             newAssigns[collection][index] = type === 'knob'
-                ? { value: 0, label: null, links: [] }
-                : { value: false, label: null, links: [] };
+                ? { ...control, value: 0, label: null, links: [] }
+                : { ...control, value: false, label: null, links: [] };
             return { ...state, quickAssigns: newAssigns };
         }
         case 'REMOVE_QUICK_ASSIGN_LINK': {
@@ -1344,8 +1395,8 @@ function reducer(state, action) {
             const remainingLinks = getQuickControlLinks(control).filter((_, i) => i !== linkIndex);
             if (remainingLinks.length === 0) {
                 newAssigns[collection][index] = type === 'knob'
-                    ? { value: 0, label: null, links: [] }
-                    : { value: false, label: null, links: [] };
+                    ? { ...control, value: 0, label: null, links: [] }
+                    : { ...control, value: false, label: null, links: [] };
             } else {
                 newAssigns[collection][index] = {
                     ...control,
@@ -1407,6 +1458,16 @@ function reducer(state, action) {
                                 newState = { ...newState, layerEffects: newLayerEffects };
                             }
                         }
+                    } else if (targetType === 'masterEffect') {
+                        const newMasterEffects = [...(newState.masterEffects || [])];
+                        if (newMasterEffects[effectIndex]) {
+                            const effect = { ...newMasterEffects[effectIndex] };
+                            effect.params = { ...effect.params, [paramName]: targetValue };
+                            const partner = getLinkedPartnerParam(link.effectId, paramName, effect.params);
+                            if (partner) effect.params = { ...effect.params, [partner]: targetValue };
+                            newMasterEffects[effectIndex] = effect;
+                            newState = { ...newState, masterEffects: newMasterEffects };
+                        }
                     } else if (targetType === 'global') {
                         if (paramName === 'master_intensity') newState = { ...newState, masterIntensity: targetValue };
                         else if (paramName === 'master_speed') newState = { ...newState, playbackFps: targetValue };
@@ -1457,9 +1518,9 @@ function reducer(state, action) {
             return newState;
         }
         case 'TOGGLE_QUICK_BUTTON': {
-            const { index } = action.payload;
+            const { index, value: forcedValue } = action.payload || {};
             const currentVal = state.quickAssigns.buttons[index].value;
-            const newValue = !currentVal;
+            const newValue = (forcedValue !== undefined) ? !!forcedValue : !currentVal;
 
             const newAssigns = {
                 ...state.quickAssigns,
@@ -1518,6 +1579,14 @@ function reducer(state, action) {
                             newState = { ...newState, layerEffects: newLayerEffects };
                         }
                     }
+                } else if (targetType === 'masterEffect') {
+                    const newMasterEffects = [...(newState.masterEffects || [])];
+                    if (newMasterEffects[effectIndex]) {
+                        const effect = { ...newMasterEffects[effectIndex] };
+                        effect.params = { ...effect.params, [paramName]: newValue };
+                        newMasterEffects[effectIndex] = effect;
+                        newState = { ...newState, masterEffects: newMasterEffects };
+                    }
                 } else {
                     const updatedClipContents = [...newState.clipContents];
                     const pageIdx = link.pageId ?? state.activePageId;
@@ -1546,6 +1615,14 @@ function reducer(state, action) {
                 }
             }
             return newState;
+        }
+        case 'TOGGLE_QUICK_BUTTON_MOMENTARY': {
+            const { index } = action.payload || {};
+            const newAssigns = { ...state.quickAssigns, buttons: [...state.quickAssigns.buttons] };
+            const control = newAssigns.buttons[index] || {};
+            const cur = !!control.momentary;
+            newAssigns.buttons[index] = { ...control, momentary: !cur, value: false };
+            return { ...state, quickAssigns: newAssigns };
         }
         case 'UPDATE_CLIP_FILE_PATH': {
             const { oldPath, newPath } = action.payload;
@@ -1737,6 +1814,7 @@ const StatsDisplay = React.memo(({ type, previewFrameCountRef, totalPointsSentRe
     const [stats, setStats] = useState({ cpu: '0.0', ram: '0', fps: 0, pps: 0, avgPps: 0, frameBudget: null });
     const cpuTextRef = useRef(null);
     const ramTextRef = useRef(null);
+    const { t } = useTranslation();
 
     useEffect(() => {
         if (type === 'system') {
@@ -1829,7 +1907,7 @@ const StatsDisplay = React.memo(({ type, previewFrameCountRef, totalPointsSentRe
     if (type === 'system') {
         return (
             <div className="systemStats">
-                <p ref={cpuTextRef} className="sysStats">CPU: ...</p><p ref={ramTextRef} className="sysStats">RAM: ...</p>
+                <p ref={cpuTextRef} className="sysStats">{t('ui.cpu')}</p><p ref={ramTextRef} className="sysStats">{t('ui.ram')}</p>
             </div>
         );
     }
@@ -1838,7 +1916,7 @@ const StatsDisplay = React.memo(({ type, previewFrameCountRef, totalPointsSentRe
         <div className="performanceStats">
             <p className="perfStats">UI-FPS: {stats.fps}</p><p className="perfStats">Out-PPS: {stats.avgPps} (Avg)</p>
             {stats.frameBudget ? (
-                <p className={`perfStats${stats.frameBudget.warn ? ' perfStatsWarn' : ''}`} title="PPS utilization of the channel with the lowest set point budget (used points/sec vs scan rate)">
+                <p className={`perfStats${stats.frameBudget.warn ? ' perfStatsWarn' : ''}`} title={t('perfStats.ppsUtilization')}>
                     PT: {stats.frameBudget.used}/{stats.frameBudget.budget} ({stats.frameBudget.pct}%)
                 </p>
             ) : null}
@@ -1904,9 +1982,11 @@ const SidePanelContainer = React.memo(({
     liveClipContentsRef,
     activeClipIndexesRef, // Use Ref
     layerEffectsRef, // Use Ref
+    masterEffectsRef, // Use Ref
     bpmRef, // Use Ref
     layerEffectSpeedsRef, // Use Ref
     layerSyncSettingsRef, // Use Ref
+    masterSyncSettingsRef, // Use Ref
     playbackFpsRef, // Use Ref
     masterIntensityRef, // Use Ref
     layerIntensitiesRef, // Use Ref
@@ -1974,7 +2054,9 @@ const SidePanelContainer = React.memo(({
             (layerBlackoutsRef.current || []).join(','),
             (layerSolosRef.current || []).join(','),
             (layerEffectSpeedsRef.current || []).map(s => (s ? `${s.mode}:${s.beats}:${s.duration}:${s.speedMultiplier}` : '')).join('|'),
-            JSON.stringify(layerSyncSettingsRef.current || [])
+            JSON.stringify(layerSyncSettingsRef.current || []),
+            JSON.stringify(masterEffectsRef.current || []),
+            JSON.stringify(masterSyncSettingsRef.current || {})
         );
 
         return sig;
@@ -2033,9 +2115,11 @@ const SidePanelContainer = React.memo(({
     const pageIdx = activePageId;
     const activeClipIndexes = activeClipIndexesRef.current;
     const layerEffects = layerEffectsRef.current;
+    const masterEffects = masterEffectsRef.current || [];
     const bpm = bpmRef.current;
     const layerEffectSpeeds = (layerEffectSpeedsRef || { current: [] }).current || [];
     const layerSyncSettings = (layerSyncSettingsRef || { current: [] }).current || [];
+    const masterSyncSettings = masterSyncSettingsRef.current || {};
     const playbackFps = playbackFpsRef.current;
     const masterIntensity = masterIntensityRef.current;
     const layerIntensities = layerIntensitiesRef.current;
@@ -2054,6 +2138,7 @@ const SidePanelContainer = React.memo(({
     const selectedClipProgress = targetPreviewWorkerId ? (progressRef.current[targetPreviewWorkerId] || 0) : 0;
 
     let selectedClipEffects = [];
+    let selectedClipSyncSettings = {};
     let selectedClipFinalIntensity = 1;
 
     if (selectedLayerIndex !== null) {
@@ -2068,6 +2153,15 @@ const SidePanelContainer = React.memo(({
             } else {
                 selectedClipEffects = lEffects;
             }
+        }
+
+        // Master effects complete the same chain the DAC output uses: clip,
+        // layer, then master. The scoped copies keep their animation state
+        // isolated from every other preview/output clip.
+        if (masterEffects.length > 0 && targetPreviewWorkerId) {
+            const scopedMaster = scopeMasterEffects(masterEffects, `selected:${targetPreviewWorkerId}`, masterSyncSettings);
+            selectedClipEffects = [...selectedClipEffects, ...scopedMaster.effects];
+            selectedClipSyncSettings = scopedMaster.syncSettings;
         }
 
         const isAnySolo = layerSolos.some(s => s);
@@ -2096,11 +2190,22 @@ const SidePanelContainer = React.memo(({
                             playbackFps,
                             clip.totalFrames
                         );
+                        const scopedMaster = masterEffects.length > 0
+                            ? scopeMasterEffects(masterEffects, `world:${workerId}`, masterSyncSettings)
+                            : null;
                         frames[workerId] = {
                             frame: liveFramesRef.current[workerId],
-                            effects: [...(clip.effects || []), ...(layerEffects[layerIndex] || [])],
+                            effects: [
+                                ...(clip.effects || []),
+                                ...(layerEffects[layerIndex] || []),
+                                ...(scopedMaster ? scopedMaster.effects : [])
+                            ],
                             layerIndex,
-                            syncSettings: { ...(clip.syncSettings || {}), ...(layerSyncSettings[layerIndex] || {}) },
+                            syncSettings: {
+                                ...(clip.syncSettings || {}),
+                                ...(layerSyncSettings[layerIndex] || {}),
+                                ...(scopedMaster ? scopedMaster.syncSettings : {})
+                            },
                             bpm: bpm,
                             clipDuration: layerFxDuration !== null ? layerFxDuration : (() => {
                                 const pb = clip.playbackSettings || {};
@@ -2120,7 +2225,7 @@ const SidePanelContainer = React.memo(({
             }
         });
         return frames;
-    }, [tick, liveFramesRef, layerEffects, layerSyncSettings, layerEffectSpeeds, bpm, playbackFps]); // Driven by tick
+    }, [tick, liveFramesRef, layerEffects, masterEffects, layerSyncSettings, masterSyncSettings, layerEffectSpeeds, bpm, playbackFps]); // Driven by tick
 
     const effectiveLayerIntensities = useMemo(() => {
         const isAnySolo = layerSolos.some(s => s);
@@ -2151,7 +2256,11 @@ const SidePanelContainer = React.memo(({
                 previewScanRate={previewScanRate}
                 beamRenderMode={beamRenderMode}
                 intensity={selectedClipFinalIntensity}
-                syncSettings={{ ...(selectedClip?.syncSettings || {}), ...(selectedLayerIndex !== null ? (layerSyncSettings[selectedLayerIndex] || {}) : {}) }}
+                syncSettings={{
+                    ...(selectedClip?.syncSettings || {}),
+                    ...(selectedLayerIndex !== null ? (layerSyncSettings[selectedLayerIndex] || {}) : {}),
+                    ...selectedClipSyncSettings
+                }}
                 bpm={bpm}
                 clipDuration={(() => {
                     const pb = selectedClip?.playbackSettings || {};
@@ -2195,6 +2304,18 @@ const SidePanelContainer = React.memo(({
 
 
 function App() {
+    const { t } = useTranslation();
+    const [showBrowserWarning, setShowBrowserWarning] = useState(false);
+    useEffect(() => {
+        const ua = navigator.userAgent || '';
+        const isChromium = /Chrome|Chromium|Edg\//.test(ua) && !/OPR\//.test(ua);
+        const isFirefox = /Firefox\//.test(ua);
+        const isSafari = /^((?!chrome|android).)*safari/i.test(ua);
+        if ((isFirefox || isSafari) && !isChromium) {
+            const dismissed = sessionStorage.getItem('truelazer-browser-warning-dismissed');
+            if (!dismissed) setShowBrowserWarning(true);
+        }
+    }, []);
     const ildaParserWorker = useIldaParserWorker();
     const thumbnailWorker = useThumbnailWorker();
     const generatorWorker = useGeneratorWorker();
@@ -2282,9 +2403,9 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
             }
             if (shouldWarnOnUnsavedChanges(from, page, dirty)) {
                 const discard = window.confirm(
-                    'The Shape Builder has unsaved changes.\n\n' +
-                    'OK - discard them and continue\n' +
-                    'Cancel - stay here so you can save first'
+                    t('dialog.shapeBuilderUnsaved') + '\n\n' +
+                    t('dialog.shapeBuilderDiscard') + '\n' +
+                    t('dialog.shapeBuilderStay')
                 );
                 if (!discard) return;
             }
@@ -2302,7 +2423,7 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
     // afterwards, or a freshly started app would claim to have unsaved work.
     const [settingsLoaded, setSettingsLoaded] = useState(false);
     // The auto-updater's preferences (check automatically, skipped version).
-    const [updatePrefs, setUpdatePrefs] = useState({ autoCheck: true, skippedVersion: '' });
+    const [updatePrefs, setUpdatePrefs] = useState({ autoCheck: true, allowPrerelease: false, skippedVersion: '' });
     // null = closed, otherwise 'bug' or 'feature'. The report window is one
     // component with two shapes rather than two separate windows.
     const [reportWindowMode, setReportWindowMode] = useState(null);
@@ -2329,6 +2450,11 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
     const channelPointCountsRef = useRef({}); // id -> points sent this stats window
 
     const [state, dispatch] = useReducer(reducer, getInitialState(initialSettingsLoaded ? initialSettings : {}));
+    const quickAssignsRef = useRef(state.quickAssigns);
+    // Context-menu IPC handlers are registered in a long-lived effect; this ref
+    // lets them call the latest quick-button writer without re-subscribing.
+    const handleSetQuickButtonValueRef = useRef(null);
+    useEffect(() => { quickAssignsRef.current = state.quickAssigns; }, [state.quickAssigns]);
 
     const throttledDispatchesRef = useRef(new Map()); // id -> throttled function
 
@@ -2361,6 +2487,9 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
         clipNames,
         thumbnailFrameIndexes,
         layerEffects,
+        masterEffects,
+        masterSyncSettings,
+        masterUiState,
         layerAssignedDacs,
         layerIntensities,
         layerAutopilots, // Add layer autopilots
@@ -2544,6 +2673,8 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
     const layerAutopilotsRef = useRef(layerAutopilots);
 
     const layerEffectsRef = useRef(layerEffects); // Update this
+    const masterEffectsRef = useRef(masterEffects || []);
+    const masterSyncSettingsRef = useRef(masterSyncSettings || {});
 
     // Temporary diagnostic: log if the "Layer Effects" list ever renders two
     // entries that share a key (indicates the same effect added twice).
@@ -2572,7 +2703,6 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
     const globalBlackoutRef = useRef(globalBlackout);
     const isPlayingRef = useRef(isPlaying);
     const isWorldOutputActiveRef = useRef(isWorldOutputActive);
-    const selectedDacRef = useRef(selectedDac);
     const bpmRef = useRef(state.bpm);
     const selectedLayerIndexRef = useRef(selectedLayerIndex);
     const selectedColIndexRef = useRef(selectedColIndex);
@@ -2599,7 +2729,6 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
     const isTimelinePageActiveRef = useRef(currentPage === 'timeline');
     useEffect(() => { isTimelinePageActiveRef.current = currentPage === 'timeline'; }, [currentPage]);
 
-    useEffect(() => { selectedDacRef.current = selectedDac; }, [selectedDac]);
     useEffect(() => { bpmRef.current = state.bpm; }, [state.bpm]);
     useEffect(() => { selectedLayerIndexRef.current = selectedLayerIndex; }, [selectedLayerIndex]);
     useEffect(() => { selectedColIndexRef.current = selectedColIndex; }, [selectedColIndex]);
@@ -2698,6 +2827,8 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
         layerIntensitiesRef.current = layerIntensities;
         layerAutopilotsRef.current = layerAutopilots;
         layerEffectsRef.current = layerEffects; // Update this
+        masterEffectsRef.current = masterEffects || [];
+        masterSyncSettingsRef.current = masterSyncSettings || {};
         layerEffectSpeedsRef.current = layerEffectSpeeds;
         layerSyncSettingsRef.current = layerSyncSettings;
         masterIntensityRef.current = masterIntensity;
@@ -2715,7 +2846,7 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
         clipNamesRef.current = clipNames;
         selectedIldaWorkerIdRef.current = selectedIldaWorkerId;
         selectedIldaTotalFramesRef.current = selectedIldaTotalFrames;
-    }, [layerIntensities, layerAssignedDacs, layerAutopilots, layerEffects, layerEffectSpeeds, layerSyncSettings, masterIntensity, layerBlackouts, layerSolos, globalBlackout, dacOutputSettings, dacs, activeClipsData, clipContents, activeClipIndexes, clipNames, selectedIldaWorkerId, selectedIldaTotalFrames]);
+    }, [layerIntensities, layerAssignedDacs, layerAutopilots, layerEffects, masterEffects, masterSyncSettings, layerEffectSpeeds, layerSyncSettings, masterIntensity, layerBlackouts, layerSolos, globalBlackout, dacOutputSettings, dacs, activeClipsData, clipContents, activeClipIndexes, clipNames, selectedIldaWorkerId, selectedIldaTotalFrames]);
 
     const generateTestLineFrame = useCallback((yPos, compStart, compEnd, shiftX) => {
         const y = 1 - (yPos * 2);
@@ -2855,10 +2986,15 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
         setPlaybackRate(rate);
     }, [playbackFps, setPlaybackRate]);
 
+    // One pending hide timer at a time: stacked setTimeouts from rapid
+    // notifications used to let the FIRST timer hide a still-current toast.
+    const notificationTimerRef = useRef(null);
     const showNotification = useCallback((message) => {
         dispatch({ type: 'SET_NOTIFICATION', payload: { message, visible: true } });
-        setTimeout(() => {
+        if (notificationTimerRef.current) clearTimeout(notificationTimerRef.current);
+        notificationTimerRef.current = setTimeout(() => {
             dispatch({ type: 'SET_NOTIFICATION', payload: { message: '', visible: false } });
+            notificationTimerRef.current = null;
         }, 3000);
     }, [dispatch]);
 
@@ -2999,11 +3135,39 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
 
                 if (layerIndex === undefined || colIndex === undefined) return;
 
+                const clip = clipContentsRef.current?.[pageId]?.[layerIndex]?.[colIndex];
+
+                // Bake the clip's effects into the exported frames so the file
+                // reflects the Chase / Translate / Mirror (etc.) stack the user
+                // actually hears. The raw parsed frames alone would export the
+                // un-effected source — which is what made stacked-effect exports
+                // come out with no effects applied at all.
+                const effectsToApply = (clip?.effects || []).filter((eff) => {
+                    if ((eff.id === 'delay' || eff.id === 'chase') && eff.params?.mode === 'channel') return false;
+                    return true;
+                });
+                const exportEffectStates = new Map();
+                const exportFps = clip?.playbackSettings?.fps || 30;
+                const bakedFrames = frames.map((frame, i) => {
+                    const totalFrames = frame.totalFrames || frames.length || 1;
+                    const progress = frame.frameNumber != null ? frame.frameNumber / totalFrames : i / Math.max(1, frames.length - 1);
+                    const processedFrame = applyEffects(frame, effectsToApply, {
+                        time: i * (1000 / exportFps),
+                        progress: progress,
+                        effectStates: exportEffectStates,
+                        syncSettings: clip?.syncSettings || {},
+                        bpm: state.bpm,
+                        clipDuration: clip?.playbackSettings?.duration || totalFrames / exportFps,
+                        assignedDacs: clip?.assignedDacs || []
+                    });
+                    const objectPoints = dropOffCanvasPoints(normalizeToObjectPoints(processedFrame));
+                    return { ...processedFrame, points: objectPoints, frameName: frame.frameName, companyName: frame.companyName };
+                });
+
                 // Use dynamic import for writer
                 import('./utils/ilda-writer.js').then(({ framesToIlda }) => {
-                    const buffer = framesToIlda(frames);
-                    const clip = clipContentsRef.current[pageId]?.[layerIndex]?.[colIndex];
-                    const defaultName = clip.fileName || 'export.ild';
+                    const buffer = framesToIlda(bakedFrames);
+                    const defaultName = clip?.fileName || 'export.ild';
 
                     if (window.electronAPI && window.electronAPI.saveIldaFile) {
                         window.electronAPI.saveIldaFile(buffer, defaultName).then(res => {
@@ -3144,6 +3308,7 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
 
             const now = performance.now();
             if (now - lastFrameTime >= dacFrameInterval) {
+                const currentMasterEffects = masterEffectsRef.current || [];
                 // Fixed-step cadence: advance the frame clock to the CURRENT slot
                 // instead of `lastFrameTime = now`. Under a main-thread stall the
                 // accumulated delay is collapsed into whole missed slots (dropped
@@ -3159,24 +3324,16 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                     // 1. Process Clip Content
                     activeClipsDataRef.current.forEach(clip => {
                         if (clip && liveFramesRef.current[clip.workerId]) {
-                            const layerDacs = layerAssignedDacsRef.current[clip.layerIndex] || [];
-                            const clipDacs = clip.assignedDacs || [];
-
-                            let combinedDacs = [...layerDacs, ...clipDacs];
-                            if (combinedDacs.length === 0 && selectedDacRef.current) {
-                                combinedDacs = [selectedDacRef.current];
-                            }
-
-                            const dacList = [];
-                            const seen = new Set();
-                            combinedDacs.forEach(d => {
-                                const ch = d.channel !== undefined ? d.channel : (d.channels && d.channels.length > 0 ? d.channels[0].serviceID : 0);
-                                const key = `${d.ip}:${ch}`;
-                                if (!seen.has(key)) {
-                                    seen.add(key);
-                                    dacList.push({ ...d, channel: ch });
-                                }
-                            });
+                            // Layer and clip assignments are additive. A clip with
+                            // neither is not routed at all: the channel selected in
+                            // the DAC panel is a settings/UI focus, not an output
+                            // route. Using it as a fallback sent every unassigned
+                            // clip to whichever channel was last clicked, and
+                            // mergeFrames() merged all of them onto that channel.
+                            const dacList = resolveClipDacs(
+                                layerAssignedDacsRef.current[clip.layerIndex],
+                                clip.assignedDacs
+                            );
 
                             if (dacList.length === 0) return;
 
@@ -3314,6 +3471,25 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                                     ...effectContext,
                                     syncSettings: (layerSyncSettingsRef.current || [])[layerIdx] || {},
                                     clipDuration: layerEffectDuration
+                                });
+                            }
+
+                            // Master effects are the last creative stage on every
+                            // active clip, matching what the previews show. Scoped
+                            // instance ids keep their phase/history independent per
+                            // clip, and the global clock gives them a master-level
+                            // timeline rather than one clip's playhead.
+                            if (currentMasterEffects.length > 0) {
+                                const scopedMaster = scopeMasterEffects(
+                                    currentMasterEffects,
+                                    `dac:${clip.workerId}`,
+                                    masterSyncSettingsRef.current || {}
+                                );
+                                modifiedFrame = applyEffects(modifiedFrame, scopedMaster.effects, {
+                                    ...effectContext,
+                                    syncSettings: scopedMaster.syncSettings,
+                                    progress: now * 0.001,
+                                    clipDuration: 1
                                 });
                             }
 
@@ -3662,6 +3838,20 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                         }
 
                         if (mergedFrame) {
+                            // Re-apply the per-output budget AFTER output processing
+                            // (dwell, safety-zone blanking/outlines, padding). Channel
+                            // Delay must not inflate PT just because its order changes.
+                            const outputBudget = resolvePointBudget(settings, playbackFpsRef.current || 30) || budgetPoints || 1000;
+                            if (mergedFrame.points instanceof Float32Array) {
+                                const numPointsOut = Math.floor(mergedFrame.points.length / 8);
+                                if (numPointsOut > outputBudget) {
+                                    mergedFrame = {
+                                        ...mergedFrame,
+                                        points: reduceFramePoints(mergedFrame.points, numPointsOut, outputBudget),
+                                    };
+                                }
+                            }
+
                             // Idle laser-off blank frames keep the DAC fed with a clean clear
                             // packet, but must not count as an active channel (would skew the
                             // active-channel count and average PPS in the stats display).
@@ -4420,18 +4610,9 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                                             assignedDacs: clipToExport.assignedDacs || []
                                         });
 
-                                        // 4. Convert to Object Points for writer
-                                        const pts = processedFrame.points;
-                                        const numPts = pts.length / 8;
-                                        const objectPoints = [];
-                                        for (let k = 0; k < numPts; k++) {
-                                            objectPoints.push({
-                                                x: pts[k * 8], y: pts[k * 8 + 1], z: pts[k * 8 + 2],
-                                                r: pts[k * 8 + 3], g: pts[k * 8 + 4], b: pts[k * 8 + 5],
-                                                blanking: pts[k * 8 + 6] > 0.5,
-                                                lastPoint: pts[k * 8 + 7] > 0.5
-                                            });
-                                        }
+                                        // 4. Convert to Object Points for writer, then drop anything
+                                        // a transform pushed outside the canvas (no canvas-edge clamping).
+                                        const objectPoints = dropOffCanvasPoints(normalizeToObjectPoints(processedFrame));
 
                                         bakedFrames.push({
                                             ...processedFrame,
@@ -4666,6 +4847,13 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                     dispatch({ type: 'CLEAR_QUICK_CONTROL', payload: { type: action.controlType, index: action.index } });
                 } else if (action.type === 'remove-quick-assign-link') {
                     dispatch({ type: 'REMOVE_QUICK_ASSIGN_LINK', payload: { type: action.controlType, index: action.index, linkIndex: action.linkIndex } });
+                } else if (action.type === 'toggle-quick-assign-momentary') {
+                    dispatch({ type: 'TOGGLE_QUICK_BUTTON_MOMENTARY', payload: { index: action.index } });
+                    // Switching between latch and hold must start from OFF;
+                    // otherwise a previously latched target stays active.
+                    if (handleSetQuickButtonValueRef.current) {
+                        handleSetQuickButtonValueRef.current(action.index, false);
+                    }
                 }
             });
         }
@@ -4854,7 +5042,7 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
     }, [settingsLoaded, markShowProjectClean]);
 
     useEffect(() => {
-        let unlistenNew, unlistenOpen, unlistenSave, unlistenSaveAs, unlistenLoad;
+        let unlistenNew, unlistenOpen, unlistenSave, unlistenSaveAs, unlistenLoad, unlistenExportTimeline;
 
         // Each page owns its own project file. The menu accelerators are
         // application-level, so they fire regardless of which page is showing;
@@ -4891,9 +5079,9 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                     hasWork = false;
                 }
                 if (hasWork) {
-                    const label = decision.owner === 'shapeBuilder' ? 'Shape' : 'Timeline';
+                    const label = decision.owner === 'shapeBuilder' ? t('dialog.shape') : t('dialog.timeline');
                     const ok = window.confirm(
-                        `Start a new ${label} project?\n\nCurrent unsaved work will be lost.`
+                        t('dialog.newProjectConfirm', { label }) + '\n\n' + t('dialog.unsavedWorkLost')
                     );
                     if (!ok) return false;
                 }
@@ -4964,7 +5152,7 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
         // stray .tlp.
         const onKeyDown = (e) => {
             if (e.defaultPrevented) return;
-            if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable)) return;
+            if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT' || e.target.isContentEditable)) return;
             const key = e.key === 'h' || e.key === 'H';
             if (key) {
                 const st = timelineBridge.stateRef?.current;
@@ -5023,6 +5211,19 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
             unlistenSave = window.electronAPI.on('save-project', () => handleProjectCommand('save'));
             unlistenSaveAs = window.electronAPI.on('save-project-as', () => handleProjectCommand('saveAs'));
 
+            unlistenExportTimeline = window.electronAPI.on('export-timeline-project', async () => {
+                if (currentPageRef.current !== 'timeline') return;
+                const res = await timelineBridge.actionsRef?.current?.exportProject?.();
+                if (res?.success) {
+                    showNotification(`Exported timeline project to ${res.filePath}`);
+                } else if (res?.missing?.length) {
+                    showNotification(`Export failed: ${res.missing.length} missing file(s)`);
+                    console.warn('Timeline export missing files:', res.missing);
+                } else if (res?.error) {
+                    showNotification(`Export failed: ${res.error}`);
+                }
+            });
+
             unlistenLoad = window.electronAPI.on('load-project-data', (data) => {
                 dispatch({ type: 'LOAD_PROJECT', payload: data });
                 // The freshly opened document is the clean baseline.
@@ -5037,6 +5238,7 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
             if (unlistenOpen) unlistenOpen();
             if (unlistenSave) unlistenSave();
             if (unlistenSaveAs) unlistenSaveAs();
+            if (unlistenExportTimeline) unlistenExportTimeline();
             if (unlistenLoad) unlistenLoad();
         };
     }, []); // Run once on mount
@@ -5202,17 +5404,22 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                 // Never let the guard itself block the app from closing.
                 console.warn('Unsaved-work check failed; continuing.', error);
             }
-            const items = describeUnsavedWork(editors);
+                const unsavedLabels = {
+                    showProject: t('dialog.unsavedShowProject'),
+                    shapeBuilder: t('dialog.unsavedShapeBuilder'),
+                    timeline: t('dialog.unsavedTimeline'),
+                };
+                const items = describeUnsavedWork(editors, unsavedLabels);
             let proceed = true;
             if (items.length > 0) {
                 // Logged because "the app asked to discard my work when I had
                 // not done any" is the kind of question that can only be
                 // answered from the log.
                 console.warn('[Quit] unsaved work found in:', items.join(', '));
-                const prompt = unsavedWorkPrompt(editors);
+                const prompt = unsavedWorkPrompt(editors, unsavedLabels);
                 proceed = window.confirm(
                     reason === 'update'
-                        ? `TrueLazer is about to install an update and restart.\n\n${prompt}`
+                        ? t('dialog.updateRestartPrefix') + '\n\n' + prompt
                         : prompt
                 );
             }
@@ -5583,6 +5790,46 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
         dispatch({ type: 'REMOVE_LAYER_EFFECT', payload: { layerIndex: selectedLayerIndex, effectIndex } });
     }, [dispatch, selectedLayerIndex]);
 
+    const handleAddMasterEffect = useCallback((effect) => {
+        // Same double-drop guard as clip/layer panels: a single drag can fire
+        // multiple drop events in quick succession.
+        const nowAdd = Date.now();
+        const effKey = effect.id || effect.name;
+        const lastAdd = lastEffectAddRef.current['master'];
+        if (lastAdd && lastAdd.id === effKey && nowAdd - lastAdd.time < 350) return;
+        lastEffectAddRef.current['master'] = { id: effKey, time: nowAdd };
+
+        const effectInstance = {
+            ...effect,
+            instanceId: generateId(),
+            params: { ...effect.defaultParams }
+        };
+        if (masterEffectsRef.current) {
+            masterEffectsRef.current = [...masterEffectsRef.current, effectInstance];
+        }
+        dispatch({ type: 'ADD_MASTER_EFFECT', payload: { effect: effectInstance } });
+    }, [dispatch]);
+
+    const handleRemoveMasterEffect = useCallback((effectIndex) => {
+        if (masterEffectsRef.current) {
+            const next = [...masterEffectsRef.current];
+            next.splice(effectIndex, 1);
+            masterEffectsRef.current = next;
+        }
+        dispatch({ type: 'REMOVE_MASTER_EFFECT', payload: { effectIndex } });
+    }, [dispatch]);
+
+    const handleMasterEffectParameterChange = useCallback((effectIndex, paramName, newValue) => {
+        if (masterEffectsRef.current && masterEffectsRef.current[effectIndex]) {
+            const next = [...masterEffectsRef.current];
+            const effect = { ...next[effectIndex] };
+            effect.params = { ...effect.params, [paramName]: newValue };
+            next[effectIndex] = effect;
+            masterEffectsRef.current = next;
+        }
+        dispatch({ type: 'UPDATE_MASTER_EFFECT_PARAM', payload: { effectIndex, paramName, value: newValue } });
+    }, [dispatch]);
+
     // Shared live-ref mutation helper for clip edits that are dispatched to the
     // reducer. The ClipSettingsPanel renders from liveClipContentsRef (the same
     // object the DAC loop reads), which is only re-synced from committed state
@@ -5694,6 +5941,13 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
             { type: 'SET_LAYER_PARAM_SYNC', payload: { layerIndex: selectedLayerIndex, paramId, syncMode } }
         );
     }, [debouncedDispatch, selectedLayerIndex]);
+
+    const handleSetMasterParamSync = useCallback((paramId, syncMode) => {
+        debouncedDispatch(
+            `master-param-sync-${paramId}`,
+            { type: 'SET_MASTER_PARAM_SYNC', payload: { paramId, syncMode } }
+        );
+    }, [debouncedDispatch]);
 
 
     // Re-run generator when parameters of the selected clip change - REMOVED TO PREVENT LOOP
@@ -6610,6 +6864,15 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
         dispatch({ type: 'SET_DACS', payload: dacs });
     }, []);
 
+    // The companion (phone) shows only outputs available in the current
+    // project: the latest scan's channels, not every key ever written to
+    // the shared store. Report the list so the LAN server can filter.
+    useEffect(() => {
+        if (!window.electronAPI?.companionSetAvailable) return;
+        const keys = dacOutputRows(dacs).map((r) => r.key);
+        window.electronAPI.companionSetAvailable(keys).catch(() => {});
+    }, [dacs]);
+
     // The Timeline discovers its own DACs. Hand them over so the Output
     // Settings window - which is bound to this app's DAC list - lists the
     // channels the timeline actually routes to, instead of an empty list.
@@ -6619,9 +6882,24 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
             dispatch({ type: 'SET_DACS', payload: list });
         };
         timelineBridge.onOpenOutputSettings = () => setShowOutputSettingsWindow(true);
+        // The Timeline reports a missing audio track through the bridge. Keep a
+        // single entry per request id and replace it when a new project points
+        // at a different (also missing) file.
+        timelineBridge.onMissingFile = (entry) => {
+            if (!entry || !entry.filePath) return;
+            setMissingFiles((prev) => [
+                ...prev.filter((f) => f.requestId !== entry.requestId),
+                entry,
+            ]);
+        };
+        timelineBridge.onMissingFileResolved = (requestId) => {
+            setMissingFiles((prev) => prev.filter((f) => f.requestId !== requestId));
+        };
         return () => {
             timelineBridge.onDacList = null;
             timelineBridge.onOpenOutputSettings = null;
+            timelineBridge.onMissingFile = null;
+            timelineBridge.onMissingFileResolved = null;
         };
     }, []);
 
@@ -6874,6 +7152,12 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                     const partner = getLinkedPartnerParam(link.effectId, paramName, layerEffectsRef.current[layerIndex][effectIndex].params);
                     if (partner) layerEffectsRef.current[layerIndex][effectIndex].params[partner] = targetValue;
                 }
+            } else if (targetType === 'masterEffect') {
+                if (masterEffectsRef.current && masterEffectsRef.current[effectIndex]) {
+                    masterEffectsRef.current[effectIndex].params[paramName] = targetValue;
+                    const partner = getLinkedPartnerParam(link.effectId, paramName, masterEffectsRef.current[effectIndex].params);
+                    if (partner) masterEffectsRef.current[effectIndex].params[partner] = targetValue;
+                }
             } else if (targetType === 'effect' || targetType === 'generator') {
                 const pageIdx = link.pageId ?? state.activePageId;
                 if (liveClipContentsRef.current && liveClipContentsRef.current[pageIdx] && liveClipContentsRef.current[pageIdx][layerIndex] && liveClipContentsRef.current[pageIdx][layerIndex][colIndex]) {
@@ -6900,10 +7184,14 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
         );
     }, [state.quickAssigns, debouncedDispatch]);
 
-    const handleToggleQuickButton = useCallback((index) => {
+    // Shared by latching clicks and temp/hold presses. `forcedValue` lets the
+    // mouse/keyboard release write an explicit OFF without waiting for a React
+    // state round-trip, which is what makes momentary effects release reliably.
+    const handleSetQuickButtonValue = useCallback((index, forcedValue) => {
         const btn = state.quickAssigns.buttons[index];
+        if (!btn) return;
         const links = getQuickControlLinks(btn);
-        const newValue = !btn.value;
+        const newValue = forcedValue !== undefined ? !!forcedValue : !btn.value;
         const isSingle = links.length === 1;
 
         for (const link of links) {
@@ -6911,9 +7199,11 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
             const paramName = link.paramName || link.paramId;
 
             if (targetType === 'transport') {
-                if (paramName === 'play') handlePlay();
-                else if (paramName === 'pause') handlePause();
-                else if (paramName === 'stop') handleStop();
+                if (newValue) {
+                    if (paramName === 'play') handlePlay();
+                    else if (paramName === 'pause') handlePause();
+                    else if (paramName === 'stop') handleStop();
+                }
                 // These functions handle their own dispatch
                 if (isSingle) return;
                 continue;
@@ -6922,11 +7212,11 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
             if (targetType === 'global') {
                 if (paramName === 'blackout') globalBlackoutRef.current = newValue;
                 else if (paramName === 'laser_output') {
-                    handleToggleWorldOutput();
+                    if (newValue) handleToggleWorldOutput();
                     if (isSingle) return;
                     continue;
                 } else if (paramName === 'clear') {
-                    handleClearAllActive();
+                    if (newValue) handleClearAllActive();
                     if (isSingle) return;
                     continue;
                 }
@@ -6942,6 +7232,10 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                 if (layerEffectsRef.current[layerIndex] && layerEffectsRef.current[layerIndex][effectIndex]) {
                     layerEffectsRef.current[layerIndex][effectIndex].params[paramName] = newValue;
                 }
+            } else if (targetType === 'masterEffect') {
+                if (masterEffectsRef.current && masterEffectsRef.current[effectIndex]) {
+                    masterEffectsRef.current[effectIndex].params[paramName] = newValue;
+                }
             } else if (targetType === 'effect' || targetType === 'generator') {
                 const pageIdx = link.pageId ?? state.activePageId;
                 if (liveClipContentsRef.current && liveClipContentsRef.current[pageIdx] && liveClipContentsRef.current[pageIdx][layerIndex] && liveClipContentsRef.current[pageIdx][layerIndex][colIndex]) {
@@ -6956,8 +7250,14 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
             }
         }
 
-        dispatch({ type: 'TOGGLE_QUICK_BUTTON', payload: { index } });
+        dispatch({ type: 'TOGGLE_QUICK_BUTTON', payload: { index, value: newValue } });
     }, [state.quickAssigns, handlePlay, handlePause, handleStop, handleToggleWorldOutput, handleClearAllActive, state.activePageId]);
+
+    const handleToggleQuickButton = useCallback((index) => {
+        handleSetQuickButtonValue(index);
+    }, [handleSetQuickButtonValue]);
+
+    handleSetQuickButtonValueRef.current = handleSetQuickButtonValue;
 
     const handleTapTempo = useCallback(() => {
         const now = Date.now();
@@ -7303,7 +7603,10 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                     handleUpdateQuickControl('knob', index, normalizedValue);
                 } else if (finalId.startsWith('quick_btn_')) {
                     const index = parseInt(finalId.split('_')[2]);
-                    if (value > 0) { // Toggle on press
+                    const momentary = !!quickAssignsRef.current?.buttons?.[index]?.momentary;
+                    if (momentary) {
+                        handleSetQuickButtonValue(index, value > 0);
+                    } else if (value > 0) { // Toggle on press
                         handleToggleQuickButton(index);
                     }
                 } else if (finalId.startsWith('dimmer_')) {
@@ -7367,7 +7670,7 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                     }
                 }
         }
-    }, [handlePlay, handlePause, handleStop, handleClearAllActive, handleDeactivateLayerClips, handlePlaybackFpsChange, state.bpm, state.activePageId, handleClipPreview, handleActivateClick, handleColumnTrigger, clipContents, selectedLayerIndex, selectedColIndex, dacOutputSettings, handleTapTempo]);
+    }, [handlePlay, handlePause, handleStop, handleClearAllActive, handleDeactivateLayerClips, handlePlaybackFpsChange, state.bpm, state.activePageId, handleClipPreview, handleActivateClick, handleColumnTrigger, clipContents, selectedLayerIndex, selectedColIndex, dacOutputSettings, handleTapTempo, handleSetQuickButtonValue]);
 
     const handleToggleBeamEffect = useCallback((target) => {
         if (target === 'world') {
@@ -7458,10 +7761,14 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
         if (!window.electronAPI || !window.electronAPI.showOpenDialog) return;
 
         try {
+            const isAudio = fileEntry.type === 'audio' || fileEntry.type === 'timeline-audio'
+                || /\.(wav|mp3|ogg|flac|m4a|aac|aiff?)$/i.test(fileEntry.fileName || '');
             const response = await window.electronAPI.showOpenDialog({
                 title: `Locate missing file: ${fileEntry.fileName}`,
                 defaultPath: fileEntry.filePath,
-                filters: [{ name: 'ILDA Files', extensions: ['ild'] }, { name: 'All Files', extensions: ['*'] }],
+                filters: isAudio
+                    ? [{ name: 'Audio Files', extensions: ['wav', 'mp3', 'ogg', 'flac', 'm4a', 'aac', 'aif', 'aiff'] }, { name: 'All Files', extensions: ['*'] }]
+                    : [{ name: 'ILDA Files', extensions: ['ild'] }, { name: 'All Files', extensions: ['*'] }],
                 properties: ['openFile']
             });
 
@@ -7489,8 +7796,12 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                     }
                 }
 
-                // Remove from missing list
-                setMissingFiles(prev => prev.filter(f => f.requestId !== fileEntry.requestId));
+                // Remove from missing list. The timeline track is removed only
+                // after its new path is actually bound (below), so a failed
+                // decode keeps the prompt around.
+                if (fileEntry.type !== 'timeline-audio') {
+                    setMissingFiles(prev => prev.filter(f => f.requestId !== fileEntry.requestId));
+                }
 
                 // 2. Auto-resolve others by scanning ALL clips
                 // We infer the old directory from the fileEntry
@@ -7591,16 +7902,33 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                         }
                     }
 
-                    // Timeline audio file in the same directory
-                    const tlAudio = tlState.audio;
-                    if (tlAudio?.path && getDir(tlAudio.path) === oldDirectory) {
+                    // Timeline audio track (stored under settings.audio, not at
+                    // the state root). Bind the exact file the user picked,
+                    // even when they had to rename it while relocating.
+                    const tlAudio = tlState.settings?.audio;
+                    if (fileEntry.type === 'timeline-audio' || (tlAudio?.path && tlAudio.path === fileEntry.filePath)) {
+                        if (timelineBridge.loadAudio) {
+                            await timelineBridge.loadAudio(newPath);
+                        } else {
+                            tlActions.setAudio({ ...tlAudio, path: newPath });
+                        }
+                        setMissingFiles(prev => prev.filter(f =>
+                            f.requestId !== fileEntry.requestId && f.filePath !== tlAudio?.path
+                        ));
+                    } else if (tlAudio?.path && getDir(tlAudio.path) === oldDirectory) {
+                        // Another file from the same folder moved with it:
+                        // follow the same directory rename.
                         const fileName = getFile(tlAudio.path);
                         const potentialPath = `${newDirectory}${sep}${fileName}`;
                         if (tlAudio.path !== potentialPath) {
                             const exists = await window.electronAPI.checkFileExists(potentialPath);
                             if (exists) {
                                 console.log(`[Relocate] Auto-resolving timeline audio: ${fileName}`);
-                                tlActions.setAudio({ ...tlAudio, path: potentialPath });
+                                if (timelineBridge.loadAudio) {
+                                    await timelineBridge.loadAudio(potentialPath);
+                                } else {
+                                    tlActions.setAudio({ ...tlAudio, path: potentialPath });
+                                }
                                 processedOldPaths.add(tlAudio.path);
                                 setMissingFiles(prev => prev.filter(f => f.filePath !== tlAudio.path));
                             }
@@ -7691,6 +8019,7 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
 
     const MidiFeedbackHandler = React.memo(({ isPlaying, globalBlackout, layerBlackouts, layerSolos, isWorldOutputActive, clipContents, activeClipIndexes, selectedLayerIndex, selectedColIndex, quickAssigns, activePageId, theme }) => {
         const { sendFeedback } = useMidi();
+        const { t } = useTranslation();
 
         useEffect(() => {
             if (!sendFeedback) return;
@@ -7749,6 +8078,13 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
     const handleOpenOutputSettings = useCallback(() => setShowOutputSettingsWindow(true), [setShowOutputSettingsWindow]);
     const handleOpenShortcutsSettings = useCallback(() => setShowShortcutsWindow(true), [setShowShortcutsWindow]);
     const handleSetRenderSetting = useCallback((setting, value) => {
+        if (setting === 'layerMergeMode') {
+            // Keep the Timeline playback merge in step with the Output
+            // Processing layer-merge selector so both editors compose
+            // simultaneous shapes the same way instead of the timeline
+            // hardcoding its own merge strategy.
+            timelineBridge.actionsRef?.current?.setSettings?.({ layerMergeMode: value });
+        }
         if (setting === 'optimizationEnabled' || setting === 'optimizationMaxDist' || setting === 'optimizationPathDwell') {
             const actionType = `SET_${setting.replace(/([A-Z])/g, '_$1').toUpperCase()}`;
             dispatch({ type: actionType, payload: Number(value) });
@@ -7792,9 +8128,9 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
             <div className="bottom-panel">
                 <div className="bottom-panel-tabs-container-1">
                     <div className="bottom-panel-tabs-1">
-                        <button className={`tab-button-1 ${activeBottomTab_1 === 'files' ? 'active' : ''}`} onClick={() => setActiveBottomTab_1('files')}>Files</button>
-                        <button className={`tab-button-1 ${activeBottomTab_1 === 'generators' ? 'active' : ''}`} onClick={() => setActiveBottomTab_1('generators')}>Generators</button>
-                        <button className={`tab-button-1 ${activeBottomTab_1 === 'effects' ? 'active' : ''}`} onClick={() => setActiveBottomTab_1('effects')}>Effects</button>
+                        <button className={`tab-button-1 ${activeBottomTab_1 === 'files' ? 'active' : ''}`} onClick={() => setActiveBottomTab_1('files')}>{t('ui.files')}</button>
+                        <button className={`tab-button-1 ${activeBottomTab_1 === 'generators' ? 'active' : ''}`} onClick={() => setActiveBottomTab_1('generators')}>{t('ui.generators')}</button>
+                        <button className={`tab-button-1 ${activeBottomTab_1 === 'effects' ? 'active' : ''}`} onClick={() => setActiveBottomTab_1('effects')}>{t('ui.effects')}</button>
                     </div>
                     <div className="bottom-panel-tab-content-1">
                         {activeBottomTab_1 === 'files' && <FileBrowser
@@ -7812,8 +8148,9 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
 
                 <div className="bottom-panel-tabs-container-2">
                     <div className="bottom-panel-tabs-2">
-                        <button className={`tab-button-2 ${activeBottomTab_2 === 'clip' ? 'active' : ''}`} onClick={() => setActiveBottomTab_2('clip')}>Clip-Settings</button>
-                        <button className={`tab-button-2 ${activeBottomTab_2 === 'layer' ? 'active' : ''}`} onClick={() => setActiveBottomTab_2('layer')}>Layer-Settings</button>
+                        <button className={`tab-button-2 ${activeBottomTab_2 === 'clip' ? 'active' : ''}`} onClick={() => setActiveBottomTab_2('clip')}>{t('ui.clip_settings')}</button>
+                        <button className={`tab-button-2 ${activeBottomTab_2 === 'layer' ? 'active' : ''}`} onClick={() => setActiveBottomTab_2('layer')}>{t('ui.layer_settings')}</button>
+                        <button className={`tab-button-2 ${activeBottomTab_2 === 'master' ? 'active' : ''}`} onClick={() => setActiveBottomTab_2('master')}>{t('ui.master_settings')}</button>
                     </div>
                     <div className="bottom-panel-tab-content-2">
                         {activeBottomTab_2 === 'clip' && <ClipSettingsPanel
@@ -7862,6 +8199,20 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                             onRegisterPreset={handleRegisterPreset}
                             liveFramesRef={liveFramesRef}
                             activePageId={activePageId}
+                        />}
+                        {activeBottomTab_2 === 'master' && <MasterSettingsPanel
+                            masterEffects={masterEffects || []}
+                            onAddEffect={handleAddMasterEffect}
+                            onRemoveEffect={handleRemoveMasterEffect}
+                            onParamChange={handleMasterEffectParameterChange}
+                            onSetParamSync={handleSetMasterParamSync}
+                            syncSettings={masterSyncSettings}
+                            uiState={masterUiState}
+                            onUpdateUiState={(uiState) => dispatch({ type: 'UPDATE_MASTER_UI_STATE', payload: { uiState } })}
+                            progressRef={progressRef}
+                            getFftLevels={getFftLevels}
+                            bpm={bpm}
+                            onRegisterPreset={handleRegisterPreset}
                         />}
                         {activeBottomTab_2 === 'layer' && <LayerSettingsPanel
                             selectedLayerIndex={selectedLayerIndex}
@@ -7916,6 +8267,7 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                         handleToggleQuickButton(i);
                     }}
                     onAssign={handleAssignQuickControl}
+                    onSetButtonValue={handleSetQuickButtonValue}
                     onClearThumbnailCache={handleClearThumbnailCache}
                 />
             </div>
@@ -7936,7 +8288,7 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                 />
             </div>
         </>
-    ), [activeBottomTab_1, activeBottomTab_2, fileBrowserViewMode, fileBrowserPath, ildaParserWorker, activePageId, setActiveBottomTab_1, setActiveBottomTab_2, dispatch, selectedLayerIndex, selectedColIndex, selectedClip, getAudioInfo, bpm, getFftLevels, stopAudio, setClipVolume, handleEffectParameterChange, handleAddEffect, handleRemoveEffect, handleReorderEffects, handleAddLayerEffect, handleRemoveLayerEffect, handleSetParamSync, handleSetLayerParamSync, handleToggleDacMirror, handleRemoveDac, handleReorderDacs, handleAudioError, handleRegisterPreset, liveFramesRef, layerAutopilots, layerEffects, layerUiStates, layerEffectSpeeds, layerSyncSettings, layerAssignedDacs, dacs, dacOutputSettings, handleDacSelected, handleDacsDiscovered, handleUpdateDacSettings, handleApplyDacGroup, enabledShortcuts, quickAssigns, setShowOutputSettingsWindow, setShowShortcutsWindow, showBeamEffect, beamAlpha, fadeAlpha, previewScanRate, beamRenderMode, worldShowBeamEffect, worldBeamRenderMode, state.settingsPanelCollapsed, optimizationEnabled, optimizationMaxDist, optimizationPathDwell, optimizationSettings, handleUpdateQuickControl, handleToggleQuickButton, handleOpenOutputSettings, handleOpenShortcutsSettings, handleSetRenderSetting, handleAssignQuickControl, handleClearThumbnailCache, settingsPanelRenderSettings, playbackFps, progressRef, selectedLayerActiveClip, committedPlaybackSettings, previewFrameCountRef, totalPointsSentRef, activeChannelsCountRef, lastStatUpdateTimeRef]);
+    ), [activeBottomTab_1, activeBottomTab_2, fileBrowserViewMode, fileBrowserPath, ildaParserWorker, activePageId, setActiveBottomTab_1, setActiveBottomTab_2, dispatch, selectedLayerIndex, selectedColIndex, selectedClip, getAudioInfo, bpm, getFftLevels, stopAudio, setClipVolume, handleEffectParameterChange, handleAddEffect, handleRemoveEffect, handleReorderEffects, handleAddLayerEffect, handleRemoveLayerEffect, handleSetParamSync, handleSetLayerParamSync, handleToggleDacMirror, handleRemoveDac, handleReorderDacs, handleAudioError, handleRegisterPreset, liveFramesRef, layerAutopilots, layerEffects, masterEffects, masterSyncSettings, masterUiState, handleAddMasterEffect, handleRemoveMasterEffect, handleMasterEffectParameterChange, handleSetMasterParamSync, layerUiStates, layerEffectSpeeds, layerSyncSettings, layerAssignedDacs, dacs, dacOutputSettings, handleDacSelected, handleDacsDiscovered, handleUpdateDacSettings, handleApplyDacGroup, enabledShortcuts, quickAssigns, setShowOutputSettingsWindow, setShowShortcutsWindow, showBeamEffect, beamAlpha, fadeAlpha, previewScanRate, beamRenderMode, worldShowBeamEffect, worldBeamRenderMode, state.settingsPanelCollapsed, optimizationEnabled, optimizationMaxDist, optimizationPathDwell, optimizationSettings, handleUpdateQuickControl, handleToggleQuickButton, handleSetQuickButtonValue, handleOpenOutputSettings, handleOpenShortcutsSettings, handleSetRenderSetting, handleAssignQuickControl, handleClearThumbnailCache, settingsPanelRenderSettings, playbackFps, progressRef, selectedLayerActiveClip, committedPlaybackSettings, previewFrameCountRef, totalPointsSentRef, activeChannelsCountRef, lastStatUpdateTimeRef, t]);
 
     // Memoized middle-bar subtree: none of its inputs change on a clip trigger, so
     // React reuses this element and skips diffing it, reducing per-trigger work.
@@ -7959,7 +8311,7 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                                 className={`page-btn ${activePageId === i ? 'active' : ''}`}
                                 onClick={() => dispatch({ type: 'SET_ACTIVE_PAGE', payload: i })}
                                 onContextMenu={(e) => { e.preventDefault(); if (window.electronAPI && window.electronAPI.showPageContextMenu) window.electronAPI.showPageContextMenu(i); }}
-                                title={pageNames && pageNames[i] ? pageNames[i] : `Page ${i + 1}`}
+                                title={pageNames && pageNames[i] && !Object.keys(TRANSLATIONS).some(loc => translate(loc, 'page.defaultName', { index: i + 1 }) === pageNames[i]) ? pageNames[i] : t('page.defaultName', { index: i + 1 })}
                                 style={{
                                     background: activePageId === i ? 'var(--theme-color)' : '#333',
                                     color: activePageId === i ? '#000' : '#ccc',
@@ -7976,7 +8328,7 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                                     whiteSpace: 'nowrap'
                                 }}
                             >
-                                {pageNames && pageNames[i] ? pageNames[i] : i + 1}
+                                {pageNames && pageNames[i] && !Object.keys(TRANSLATIONS).some(loc => translate(loc, 'page.defaultName', { index: i + 1 }) === pageNames[i]) ? pageNames[i] : t('page.defaultName', { index: i + 1 })}
                             </button>
                         </Mappable>
                     ))}
@@ -7987,7 +8339,7 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
 
             </div>
         </div>
-    ), [bpm, dispatch, numPages, activePageId, pageNames, handleTapTempo, bpmSource, handleBpmSourceChange]);
+    ), [bpm, dispatch, numPages, activePageId, pageNames, handleTapTempo, bpmSource, handleBpmSourceChange, t]);
 
     return (
         <MidiProvider onMidiCommand={handleMidiCommand} theme={theme} enabledShortcuts={enabledShortcuts}>
@@ -8045,6 +8397,11 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                             setUpdatePrefs((prev) => ({ ...prev, autoCheck: value }));
                             window.electronAPI?.setUpdatePreferences?.({ autoCheck: value });
                         }}
+                        allowPrerelease={updatePrefs.allowPrerelease}
+                        onToggleAllowPrerelease={(value) => {
+                            setUpdatePrefs((prev) => ({ ...prev, allowPrerelease: value }));
+                            window.electronAPI?.setUpdatePreferences?.({ allowPrerelease: value });
+                        }}
                     />
                     <OutputSettingsWindow
                         show={showOutputSettingsWindow}
@@ -8084,6 +8441,12 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                             layerMergeMode: layerMergeMode
                         }}
                         onSetRenderSetting={(setting, value) => {
+                            if (setting === 'layerMergeMode') {
+                                // Keep the Timeline playback merge in step with
+                                // this selector instead of the timeline hardcoding
+                                // its own merge strategy.
+                                timelineBridge.actionsRef?.current?.setSettings?.({ layerMergeMode: value });
+                            }
                             if (setting === 'optimizationEnabled' || setting === 'optimizationMaxDist' || setting === 'optimizationPathDwell') {
                                 const actionType = `SET_${setting.replace(/([A-Z])/g, '_$1').toUpperCase()}`;
                                 dispatch({ type: actionType, payload: Number(value) });
@@ -8257,7 +8620,13 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                                                                 layerIndex={layerIndex}
                                                                 colIndex={colIndex}
                                                                 pageId={pageIdx}
-                                                                clipName={clipNames?.[pageIdx]?.[layerIndex]?.[colIndex] || `Clip ${layerIndex + 1}-${colIndex + 1}`}
+                                                                clipName={(() => {
+                                                const raw = clipNames?.[pageIdx]?.[layerIndex]?.[colIndex];
+                                                if (!raw || Object.keys(TRANSLATIONS).some(loc => translate(loc, 'clip.defaultName', { row: layerIndex + 1, col: colIndex + 1 }) === raw)) {
+                                                    return t('clip.defaultName', { row: layerIndex + 1, col: colIndex + 1 });
+                                                }
+                                                return raw;
+                                            })()}
                                                                 clipContent={currentClipContent}
                                                                 thumbnailFrameIndex={thumbnailFrameIndexes[pageIdx]?.[layerIndex]?.[colIndex] || 0}
                                                                 thumbnailRenderMode={thumbnailRenderMode} // Add this prop
@@ -8323,8 +8692,10 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                                         liveClipContentsRef={liveClipContentsRef}
                                         activeClipIndexesRef={activeClipIndexesRef}
                                         layerEffectsRef={layerEffectsRef}
+                                        masterEffectsRef={masterEffectsRef}
                                         layerEffectSpeedsRef={layerEffectSpeedsRef}
                                         layerSyncSettingsRef={layerSyncSettingsRef}
+                                        masterSyncSettingsRef={masterSyncSettingsRef}
                                         bpmRef={bpmRef}
                                         playbackFpsRef={playbackFpsRef}
                                         masterIntensityRef={masterIntensityRef}
@@ -8352,6 +8723,15 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                     )}
                 </KeyboardProvider>
             </ArtnetProvider>
+            {showBrowserWarning && (
+                <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.7)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 99999 }}>
+                    <div style={{ background: '#222', color: '#fff', padding: '24px', borderRadius: '8px', maxWidth: '420px', border: '1px solid #444' }}>
+                        <h3 style={{ marginTop: 0 }}>Browser Compatibility Warning</h3>
+                        <p>TrueLazer is developed and tested for Chromium-based browsers (Chrome, Edge). You are using a non-Chromium browser, so some features (sliders, audio, etc.) may not work correctly.</p>
+                        <button onClick={() => { sessionStorage.setItem('truelazer-browser-warning-dismissed', '1'); setShowBrowserWarning(false); }} style={{ marginTop: '12px', padding: '6px 12px' }}>OK</button>
+                    </div>
+                </div>
+            )}
         </MidiProvider>
     );
 }

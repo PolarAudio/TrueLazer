@@ -37,10 +37,34 @@ export function toFlat8(objPoints) {
 
 /** A single blacked / blanked point — used for blackout and idle frames. */
 export function blankFrame() {
-    const b = new Float32Array(8);
-    b[6] = 1;
-    b[7] = 1;
+    // A discrete IDN frame must contain either 0 or at least 2 samples; a
+    // single-sample frame is rejected by strict players, which then keep the
+    // last real frame on screen. Two blanked points read as fully off.
+    const b = new Float32Array(16);
+    b[6] = 1;  // point 0: blanking
+    b[14] = 1; // point 1: blanking
+    b[15] = 1; // point 1: last point
     return b;
+}
+
+/**
+ * Every cue active at timeline time `t`, ordered background → foreground:
+ * lowest layerPriority first, highest last (the merge order). Ties on
+ * layerPriority keep the most recently started cue last, so the last entry is
+ * always the winner `selectActiveCue` would pick.
+ */
+export function getActiveCues(cues, t) {
+    const active = (cues || [])
+        .filter(Boolean)
+        .filter((c) => !c.muted)
+        .map((c) => ({ c, rel: t - c.startTime }))
+        .filter(({ c, rel }) => rel >= -1e-6 && (c.isLooping || rel < c.duration));
+    return active.sort((a, b) => {
+        const pa = a.c.layerPriority || 0;
+        const pb = b.c.layerPriority || 0;
+        if (pa !== pb) return pa - pb;
+        return (a.c.startTime || 0) - (b.c.startTime || 0);
+    });
 }
 
 /**
@@ -49,18 +73,9 @@ export function blankFrame() {
  * wins; ties go to the cue that started most recently.
  */
 export function selectActiveCue(cues, t) {
-    const active = (cues || [])
-        .filter(Boolean)
-        .filter((c) => !c.muted)
-        .map((c) => ({ c, rel: t - c.startTime }))
-        .filter(({ c, rel }) => rel >= -1e-6 && (c.isLooping || rel < c.duration));
-    if (active.length === 0) return null;
-    active.sort((a, b) => {
-        const prio = (b.c.layerPriority || 0) - (a.c.layerPriority || 0);
-        if (prio !== 0) return prio;
-        return b.c.startTime - a.c.startTime;
-    });
-    return active[0].c;
+    const active = getActiveCues(cues, t);
+    const top = active[active.length - 1];
+    return top ? top.c : null;
 }
 
 /**

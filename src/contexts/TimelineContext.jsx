@@ -28,7 +28,17 @@ const STORAGE_KEY = 'truelazer:timeline:v1';
 // `onDacList` lets the timeline hand its discovered DACs to the app, so the
 // Output Settings window sees the same channels the timeline routed.
 // `onOpenOutputSettings` lets the timeline open that window.
-export const timelineBridge = { stateRef: null, actionsRef: null, onDacList: null, onOpenOutputSettings: null };
+export const timelineBridge = {
+    stateRef: null,
+    actionsRef: null,
+    onDacList: null,
+    onOpenOutputSettings: null,
+    // The app shell owns the shared RelocateModal, so the timeline reports a
+    // missing track through the bridge and later asks it to bind the new path.
+    onMissingFile: null,
+    onMissingFileResolved: null,
+    loadAudio: null,
+};
 
 export const generateId = (prefix = 'tl') =>
     `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -79,6 +89,11 @@ export const DEFAULT_TIMELINE_SETTINGS = Object.freeze({
     // optimizes), including interpolation, corner dwell and safety-zone
     // boundary dwell.
     optimizeOnPlayback: false,
+    // How simultaneous timeline shapes on one channel / DAC output are
+    // composed: 'priority' (one winning shape), 'combine' (sequential with
+    // blanking transitions) or 'overlay' (lower layerIndex on top, cut+blend).
+    // Driven from the Output Processing window's Layer Merge selector.
+    layerMergeMode: 'overlay',
 });
 
 export function createInitialTimelineState() {
@@ -477,6 +492,26 @@ function dedupeKeyframeIds(lane) {
     };
 }
 
+function sanitizeMachineSpecific(value) {
+    if (Array.isArray(value)) return value.map(sanitizeMachineSpecific);
+    if (!value || typeof value !== 'object') return value;
+    const out = { ...value };
+    if (Array.isArray(out.customOrder)) {
+        out.customOrder = out.customOrder.map((item, idx) => {
+            if (!item || typeof item !== 'object') return { originalIndex: idx };
+            return {
+                originalIndex: typeof item.originalIndex === 'number' ? item.originalIndex : idx,
+                ...(typeof item.label === 'string' ? { label: item.label } : {}),
+            };
+        });
+    }
+    for (const key of Object.keys(out)) {
+        out[key] = sanitizeMachineSpecific(out[key]);
+    }
+    return out;
+}
+
+
 export function normalizeHydratedState(raw) {
     const base = createInitialTimelineState();
     if (!raw || typeof raw !== 'object') return base;
@@ -505,6 +540,11 @@ export function normalizeHydratedState(raw) {
         cues[id] = newCue(id, {
             ...cue,
             workerId: cue.type === 'ILDA' ? null : cue.workerId,
+            effects: Array.isArray(cue.effects) ? cue.effects.map((e) => ({
+                ...e,
+                params: sanitizeMachineSpecific(e?.params || {}),
+            })) : (cue.effects || []),
+            effectOverrides: sanitizeMachineSpecific(cue.effectOverrides || {}),
         });
     }
 
@@ -514,8 +554,12 @@ export function normalizeHydratedState(raw) {
         if (!lane || !lane.id) continue;
         lanes[id] = newLane(id, {
             ...lane,
-            clips: Array.isArray(lane.clips) ? lane.clips : [],
+            clips: Array.isArray(lane.clips) ? lane.clips.map((c) => ({
+                ...c,
+                values: sanitizeMachineSpecific(c?.values || {}),
+            })) : [],
             keyframes: Array.isArray(lane.keyframes) ? lane.keyframes : [],
+            values: sanitizeMachineSpecific(lane?.values || {}),
         });
     }
 
@@ -1457,6 +1501,9 @@ export const TimelineProvider = ({ children }) => {
     const { audioCtx } = useAudio();
     const [state, baseDispatch] = useReducer(reducer, null, () => createInitialTimelineState());
     const [hydrated, setHydrated] = useState(false);
+    // Bumped whenever a project/local snapshot is loaded, so the audio check
+    // runs again even when the new project happens to use the same path.
+    const [projectLoadTick, setProjectLoadTick] = useState(0);
     const hydrateTimer = useRef(null);
     const hasStoredData = useRef(false);
     const [histTick, setHistTick] = useState(0);
@@ -1545,6 +1592,23 @@ export const TimelineProvider = ({ children }) => {
     // first time a never-saved project is saved — no more null-path crash.
     const saveProjectAs = useCallback(() => saveProject(null, true), [saveProject]);
 
+    const exportProject = useCallback(async () => {
+        if (!window.electronAPI?.exportTimelineProject) return { success: false };
+        const result = await window.electronAPI.exportTimelineProject({
+            channels: stateRef.current.channels,
+            cues: stateRef.current.cues,
+            lanes: stateRef.current.lanes,
+            channelOrder: stateRef.current.channelOrder,
+            settings: stateRef.current.settings,
+        });
+        if (result?.success && result.projectData) {
+            historyRef.current = { past: [], future: [] };
+            dispatch({ type: 'HYDRATE', payload: result.projectData });
+            setProjectLoadTick((t) => t + 1);
+        }
+        return result;
+    }, []);
+
     const requestNewProject = useCallback(() => {
         dispatch({ type: 'RESET' });
     }, []);
@@ -1555,6 +1619,7 @@ export const TimelineProvider = ({ children }) => {
         if (data) {
             historyRef.current = { past: [], future: [] };
             dispatch({ type: 'HYDRATE', payload: data });
+            setProjectLoadTick((t) => t + 1);
         }
         return data;
     }, []);
@@ -1572,6 +1637,41 @@ export const TimelineProvider = ({ children }) => {
         }
         setHydrated(true);
     }, []);
+
+    // A timeline project is portable between machines, but its audio track is
+    // referenced by absolute path. Flag a track that no longer exists so the
+    // shared RelocateModal can offer to locate it (ILDA cues already do this).
+    const checkedAudioRef = useRef({ path: null, loadTick: -1 });
+    useEffect(() => {
+        const audioPath = state.settings?.audio?.path || null;
+        if (checkedAudioRef.current.path === audioPath && checkedAudioRef.current.loadTick === projectLoadTick) return;
+        checkedAudioRef.current = { path: audioPath, loadTick: projectLoadTick };
+
+        if (!audioPath) {
+            timelineBridge.onMissingFileResolved?.('timeline-audio');
+            return undefined;
+        }
+        if (!window.electronAPI?.checkFileExists) return undefined;
+
+        let cancelled = false;
+        window.electronAPI.checkFileExists(audioPath)
+            .then((exists) => {
+                if (cancelled) return;
+                if (exists) {
+                    timelineBridge.onMissingFileResolved?.('timeline-audio');
+                    return;
+                }
+                timelineBridge.onMissingFile?.({
+                    filePath: audioPath,
+                    fileName: audioPath.split(/[/\\]/).pop(),
+                    requestId: 'timeline-audio',
+                    type: 'timeline-audio',
+                });
+            })
+            .catch(() => { /* a failed check is not proof the file is gone */ });
+
+        return () => { cancelled = true; };
+    }, [state.settings?.audio?.path, projectLoadTick]);
 
     // Debounced persistence
     useEffect(() => {
@@ -1666,7 +1766,15 @@ export const TimelineProvider = ({ children }) => {
                 const exists = await window.electronAPI.checkFileExists(filePath);
                 if (!exists) throw new Error(`Audio file not found: ${filePath}`);
             }
-            const res = await fetch(`file:///${filePath}`);
+            let fileUrl = null;
+            if (window.electronAPI?.getFileUrl) {
+                fileUrl = await window.electronAPI.getFileUrl(filePath);
+            }
+            if (!fileUrl) {
+                const normalized = String(filePath).replace(/\\/g, '/');
+                fileUrl = 'file:///' + normalized.split('/').map((seg, idx) => idx === 0 ? seg : encodeURIComponent(seg)).join('/');
+            }
+            const res = await fetch(fileUrl);
             if (!res.ok) throw new Error(`HTTP error! status: ${res.status}`);
             const arrayBuffer = await res.arrayBuffer();
 
@@ -1814,12 +1922,13 @@ export const TimelineProvider = ({ children }) => {
             redo,
             saveProject,
             saveProjectAs,
+            exportProject,
             openProject,
             newProject: requestNewProject,
             refreshDacOutputSettings,
             updateDacOutputSetting,
         }),
-        [clearTimelineAudio, undo, redo, saveProject, saveProjectAs, openProject, requestNewProject, refreshDacOutputSettings, updateDacOutputSetting]
+        [clearTimelineAudio, undo, redo, saveProject, saveProjectAs, exportProject, openProject, requestNewProject, refreshDacOutputSettings, updateDacOutputSetting]
     );
 
     // Keep the module-level bridge pointed at the live timeline state/actions so
@@ -1833,6 +1942,13 @@ export const TimelineProvider = ({ children }) => {
         timelineBridge.actionsRef = actionsRef;
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
+
+    // Relocating the track must re-decode it (peaks/duration), not just swap
+    // the path, so the waveform and transport length follow the new file.
+    useEffect(() => {
+        timelineBridge.loadAudio = loadTimelineAudio;
+        return () => { timelineBridge.loadAudio = null; };
+    }, [loadTimelineAudio]);
 
     const value = useMemo(
         () => ({

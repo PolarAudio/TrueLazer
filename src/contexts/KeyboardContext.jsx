@@ -12,6 +12,10 @@ export const KeyboardProvider = ({ children, onCommand, enabled = false }) => {
   const [mappings, setMappings] = useState({}); // { controlId: { key: 'Space', label: 'SPACE' } }
   
   const onCommandRef = useRef(onCommand);
+  // A held key emits repeated keydown events. Momentary quick-assign buttons
+  // must see exactly one press and one release, otherwise every repeat creates
+  // another state update and can lock the renderer in dev.
+  const pressedKeysRef = useRef(new Set());
   useEffect(() => {
     onCommandRef.current = onCommand;
   }, [onCommand]);
@@ -52,15 +56,19 @@ export const KeyboardProvider = ({ children, onCommand, enabled = false }) => {
     const handleKeyDown = (e) => {
       if (!enabled) return;
 
-      if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable) {
+      if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT' || e.target.isContentEditable) {
         return;
       }
+
+      const keyId = e.code || e.key;
+      if (e.repeat || pressedKeysRef.current.has(keyId)) return;
+      pressedKeysRef.current.add(keyId);
 
       if (isMapping && learningId) {
         e.preventDefault();
         const newMapping = {
           key: e.code,
-          label: e.code.replace('Key', '').replace('Digit', '')
+          label: e.code.replace('Key', '').replace('Digit', '').replace('Numpad', 'Num '), code: e.code, keyValue: e.key
         };
         setMappings(prev => ({ ...prev, [learningId]: newMapping }));
         setLearningId(null);
@@ -68,7 +76,7 @@ export const KeyboardProvider = ({ children, onCommand, enabled = false }) => {
       }
 
       Object.entries(mappings).forEach(([controlId, mapping]) => {
-        if (e.code === mapping.key) {
+        if (e.code === mapping.key || e.code === mapping.code || (mapping && mapping.keyValue && e.key === mapping.keyValue)) {
           e.preventDefault();
           if (onCommandRef.current) {
             onCommandRef.current(controlId, 1, 1, 'keydown');
@@ -80,12 +88,14 @@ export const KeyboardProvider = ({ children, onCommand, enabled = false }) => {
     const handleKeyUp = (e) => {
       if (!enabled) return;
 
-      if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable) {
+      pressedKeysRef.current.delete(e.code || e.key);
+
+      if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT' || e.target.isContentEditable) {
         return;
       }
 
       Object.entries(mappings).forEach(([controlId, mapping]) => {
-        if (e.code === mapping.key) {
+        if (e.code === mapping.key || e.code === mapping.code || (mapping && mapping.keyValue && e.key === mapping.keyValue)) {
           e.preventDefault();
           if (onCommandRef.current) {
             onCommandRef.current(controlId, 0, 1, 'keyup');
@@ -94,11 +104,17 @@ export const KeyboardProvider = ({ children, onCommand, enabled = false }) => {
       });
     };
 
+    // Losing focus can swallow the keyup; clear pressed state so the next press
+    // still counts as a fresh momentary trigger.
+    const handleBlur = () => pressedKeysRef.current.clear();
+
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', handleBlur);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', handleBlur);
     };
   }, [enabled, isMapping, learningId, mappings]);
 

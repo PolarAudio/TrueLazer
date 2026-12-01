@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useMidi } from '../contexts/MidiContext';
+import { useTranslation } from '../i18n';
 import { useArtnet } from '../contexts/ArtnetContext';
 import { useKeyboard } from '../contexts/KeyboardContext';
 import GlobalQuickAssigns from './GlobalQuickAssigns';
@@ -12,9 +13,11 @@ const SettingsPanel = ({
   onUpdateKnob,
   onToggleButton,
   onAssign,
+  onSetButtonValue,
   renderSettings = {},
   onSetRenderSetting
 }) => {
+  const { t } = useTranslation();
   const { 
     midiInitialized, 
     midiInputs, 
@@ -126,11 +129,11 @@ const SettingsPanel = ({
 
   return (
     <div className="settings-panel settings-panel-base">
-      <div className="settings-card-header"><h4>Global Settings</h4></div>
+      <div className="settings-card-header"><h4>{t('ui.global_settings')}</h4></div>
 
       {quickAssigns && (
           <CollapsiblePanel 
-            title="Quick Assigns"
+            title={t('settingsPanel.quickAssigns')}
             isCollapsed={!!collapsedStates['quickAssigns']}
             onToggle={(val) => handleToggle('quickAssigns', val)}
           >
@@ -139,18 +142,19 @@ const SettingsPanel = ({
                   onUpdateKnob={onUpdateKnob}
                   onToggleButton={onToggleButton}
                   onAssign={onAssign}
+                  onSetButtonValue={onSetButtonValue}
               />
           </CollapsiblePanel>
       )}
 
       {/* Channel/DAC Settings Placeholder */}
       <CollapsiblePanel 
-        title="Channel/DAC Settings"
+        title={t('settingsPanel.channelDac')}
         isCollapsed={!!collapsedStates['dacSettings']}
         onToggle={(val) => handleToggle('dacSettings', val)}
       >
-          <p className="info-text">Output routing and safety zones configuration.</p>
-          <button className="small-btn" style={{width:'100%', marginTop:'5px'}} onClick={onOpenOutputSettings}>Open Output Settings</button>
+          <p className="info-text">{t('ui.output_routing_and_safety_zones_configuration')}</p>
+          <button className="small-btn" style={{width:'100%', marginTop:'5px'}} onClick={onOpenOutputSettings}>{t('ui.open_output_settings')}</button>
       </CollapsiblePanel>
 
       {/* Shortcuts Settings Section */}
@@ -158,7 +162,7 @@ const SettingsPanel = ({
         <div className="shortcuts-settings-panel">
           {enabledShortcuts.keyboard && (
             <CollapsiblePanel 
-                title="Keyboard Shortcuts"
+                title={t('settingsPanel.keyboardShortcuts')}
                 isCollapsed={!!collapsedStates['keyboard']}
                 onToggle={(val) => handleToggle('keyboard', val)}
             >
@@ -169,12 +173,12 @@ const SettingsPanel = ({
                           onClick={toggleKeyboardLearnMode}
                           style={{ backgroundColor: isKeyboardMapping ? 'var(--theme-color)' : '', gridColumn: 'span 2' }}
                       >
-                          {isKeyboardMapping ? 'Stop Mapping' : 'Start Mapping'}
+                          {isKeyboardMapping ? t('shortcuts.stopMapping') : t('shortcuts.startMapping')}
                       </button>
-                      <button className="small-btn" onClick={saveKeyboardMappings}>Save Default</button>
+                      <button className="small-btn" onClick={saveKeyboardMappings}>{t('ui.save_default')}</button>
                       <button className="small-btn" onClick={exportKeyboardMappings}>Export</button>
                       <button className="small-btn" onClick={importKeyboardMappings}>Import</button>
-                      <button className="small-btn clear" onClick={() => setKeyboardMappings({})}>Clear</button>
+                      <button className="small-btn clear" onClick={() => setKeyboardMappings({})}>{t('ui.clear')}</button>
                     </div>
                     <p className="info-text" style={{fontSize: '9px', color: '#666', marginTop: '5px'}}>
                         Assign keys to buttons/sliders by activating "Start Mapping" and clicking a control.
@@ -184,12 +188,12 @@ const SettingsPanel = ({
           )}
           {enabledShortcuts.midi && (
             <CollapsiblePanel 
-                title="MIDI Shortcuts"
+                title={t('settingsPanel.midiShortcuts')}
                 isCollapsed={!!collapsedStates['midi']}
                 onToggle={(val) => handleToggle('midi', val)}
             >
                 {!midiInitialized ? (
-                  <p className="loading-text">Initializing MIDI...</p>
+                  <p className="loading-text">{t('ui.initializing_midi')}</p>
                 ) : (
                   <div className="midi-config">
                     <select className="param-select" value={selectedMidiInputId} onChange={handleMidiInputChange} style={{ marginBottom: '8px', width: '100%' }}>
@@ -203,12 +207,12 @@ const SettingsPanel = ({
                           onClick={toggleMidiLearnMode}
                           style={{ backgroundColor: isMapping ? 'var(--theme-color)' : '', gridColumn: 'span 2' }}
                       >
-                          {isMapping ? 'Stop Mapping' : 'Start Mapping'}
+                          {isMapping ? t('shortcuts.stopMapping') : t('shortcuts.startMapping')}
                       </button>
-                      <button className="small-btn" onClick={saveMappings}>Save Default</button>
+                      <button className="small-btn" onClick={saveMappings}>{t('ui.save_default')}</button>
                       <button className="small-btn" onClick={exportMidiMappings}>Export</button>
                       <button className="small-btn" onClick={importMidiMappings}>Import</button>
-                      <button className="small-btn clear" onClick={() => setMappings({})}>Clear</button>
+                      <button className="small-btn clear" onClick={() => setMappings({})}>{t('ui.clear')}</button>
                     </div>
                     {lastMidiEvent && (
                         <div className="last-event-status">
@@ -222,12 +226,12 @@ const SettingsPanel = ({
 
           {enabledShortcuts.artnet && (
             <CollapsiblePanel 
-                title="ArtNet Shortcuts"
+                title={t('settingsPanel.artnetShortcuts')}
                 isCollapsed={!!collapsedStates['artnet']}
                 onToggle={(val) => handleToggle('artnet', val)}
             >
                 {!artnetInitialized ? (
-                  <p className="loading-text">Initializing Art-Net...</p>
+                  <p className="loading-text">{t('ui.initializing_art_net')}</p>
                 ) : (
                   <div className="artnet-config">
                     <select 
@@ -250,13 +254,13 @@ const SettingsPanel = ({
                           onClick={toggleArtnetLearnMode}
                           style={{ backgroundColor: isArtnetMapping ? 'var(--theme-color)' : '', gridColumn: 'span 2' }}
                       >
-                          {isArtnetMapping ? 'Stop Mapping' : 'Start Mapping'}
+                          {isArtnetMapping ? t('shortcuts.stopMapping') : t('shortcuts.startMapping')}
                       </button>
-                      <button className="small-btn" onClick={autoPatchFixedFootprint} title="Auto-patch standard 110-channel layout">Auto-Patch</button>
-                      <button className="small-btn" onClick={saveArtnetMappings}>Save Default</button>
+                      <button className="small-btn" onClick={autoPatchFixedFootprint} title={t('settingsPanel.autoPatch')}>{t('ui.auto_patch')}</button>
+                      <button className="small-btn" onClick={saveArtnetMappings}>{t('ui.save_default')}</button>
                       <button className="small-btn" onClick={exportArtnetMappings}>Export</button>
                       <button className="small-btn" onClick={importArtnetMappings}>Import</button>
-                      <button className="small-btn clear" onClick={() => setArtnetMappings({})}>Clear</button>
+                      <button className="small-btn clear" onClick={() => setArtnetMappings({})}>{t('ui.clear')}</button>
                     </div>
                     {lastDmxEvent && (
                         <div className="last-event-status">
@@ -270,7 +274,7 @@ const SettingsPanel = ({
 
 {enabledShortcuts.osc && (
             <CollapsiblePanel 
-                title="OSC Shortcuts"
+                title={t('settingsPanel.oscShortcuts')}
                 isCollapsed={!!collapsedStates['osc']}
                 onToggle={(val) => handleToggle('osc', val)}
             >

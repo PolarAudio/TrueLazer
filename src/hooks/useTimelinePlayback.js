@@ -1,14 +1,15 @@
-﻿import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTimeline, getTimelineDuration, getChannelOutputs, isChannelAudible } from '../contexts/TimelineContext';
 import { useIldaParserWorker } from '../contexts/IldaParserWorkerContext';
 import { useAudio } from '../contexts/AudioContext.jsx';
 import { applyLanesToPoints, buildChannelEffects, buildGeneratorOverrides, applyCueEffectOverrides } from '../utils/timelineAutomation';
 import { applyEffects, applyOutputProcessingWithDwell } from '../utils/effects';
+import { mergeSourceFrames, composeChannelFrame, MERGE_MODE, BLEND, trimTrailingBlanks, hasLitPoints } from '../utils/layerMerge';
 import { optimizePoints } from '../utils/optimizer';
 import { resampleFrameToStep, DEFAULT_MAX_STEP } from '../utils/pointResample';
 import { resolveTransportTime } from '../utils/timelineTransport';
 import { getPreset, DEFAULT_PRESET, resolvePointBudget } from '../utils/hardwarePresets';
-import { selectActiveCue, buildGeneratorFrame, blankFrame } from '../utils/timelineCompile';
+import { selectActiveCue, getActiveCues, buildGeneratorFrame, blankFrame } from '../utils/timelineCompile';
 import { useTimelineSync } from './useTimelineSync';
 
 /**
@@ -16,7 +17,7 @@ import { useTimelineSync } from './useTimelineSync';
  *
  * Clock: rAF while playing advances a wall-clock playhead (loop-aware). When a
  * timeline audio track is loaded the element follows the playhead (drift
- * corrected), never the other way around â€” the transport always advances.
+ * corrected), never the other way around — the transport always advances.
  * When an external sync source is selected the playhead follows its signal
  * (also while paused), falling back to the wall clock during playback while no
  * signal is arriving so Play never freezes the head.
@@ -58,6 +59,9 @@ const MAX_PARSE_RETRIES = 3;
 // Channels whose outputs were logged once for differing frame lengths (avoids
 // repeating the diagnostic every frame of playback).
 const paddedChannelsLogged = new Set();
+// Merged outputs logged once per session (avoids log spam) so a broken merge is
+// visible in the dev console without running at 30 Hz.
+const mergedOutputsLogged = new Set();
 // Channels whose outputs asked for different point rates (logged once).
 const unifiedPpsLogged = new Set();
 
@@ -73,10 +77,24 @@ export function flipPoints(points, flipX, flipY) {
     return out;
 }
 
+// Showbridge builds every wire frame to its fixed PTS_FULL length in the main
+// process. Pre-padding its source here would add a large blanked hold tail that
+// the hardware budget decimator has to preserve before it reaches the lit
+// points, so most ILDA geometry would be dropped on the wire.
+export function isShowbridgeOutput(type) {
+    return String(type || '').toLowerCase() === 'showbridge';
+}
+
 // Pad a frame with blanked hold points at its last position so every output of
 // a track can be handed the same number of points. A DAC turns a frame into
 // playback time from the frame itself (point count and/or duration), so equal
 // lengths are what keeps two channels of one device advancing together.
+// Showbridge is exempt because its backend already performs the fill/padding.
+export function padFrameForOutput(points, outputType, count) {
+    if (!(count > 0) || isShowbridgeOutput(outputType)) return points;
+    return padFrameToCount(points, count);
+}
+
 export function padFrameToCount(points, count) {
     if (!points || !(count > 0)) return points;
     const typed = points instanceof Float32Array;
@@ -172,7 +190,7 @@ export function useTimelinePlayback() {
     stateRef.current = state;
     const lastPushedT = useRef(-1e100);
     // While following an external source, the playhead UI only needs to refresh
-    // at ~30 Hz â€” every rAF otherwise re-renders the whole editor.
+    // at ~30 Hz — every rAF otherwise re-renders the whole editor.
     const lastFollowPublishRef = useRef(-1e9);
     // External-source velocity tracking (unit = seconds per wall-second, so
     // ~+1 forward, ~-1 backward). The follower advances at this velocity and
@@ -249,38 +267,19 @@ export function useTimelinePlayback() {
     // (Re)build the timeline audio element when the track path changes.
     const audioPath = state.settings?.audio?.path || null;
     useEffect(() => {
+        let cancelled = false;
+        let el = null;
+
         const old = audioRef.current;
         if (old) {
             try { old.pause(); } catch (_) {}
             audioRef.current = null;
         }
         audioSrcConnectedRef.current = false;
-        if (!audioPath) return;
+        if (!audioPath) return () => { cancelled = true; };
 
-        let el;
-        try {
-            el = new Audio(`file:///${audioPath}`);
-            el.preload = 'auto';
-        } catch (e) {
-            console.warn('Timeline audio create failed:', e);
-            return;
-        }
-        audioRef.current = el;
-        audioStartPendingRef.current = false;
-
-        // A track that is still loading cannot be seeked, so a play pressed
-        // during the load was silently dropped: the element then started from
-        // its own zero and the sound ran away from the playhead. Catch it
-        // here instead, and put the element where the transport is.
-        //
-        // This must happen ONCE. 'canplay' also fires every time the element
-        // refills its buffer - and seeking the element is exactly what makes
-        // it refill - so seeking on every 'canplay' turned a routine refill
-        // into: seek -> the element re-buffers -> 'canplay' -> seek. The
-        // element spent its life seeking, never advancing, and because the
-        // audio element is the transport's clock the picture followed it back
-        // and forth. That is the choppy, stuttering playback.
         const onCanPlay = () => {
+            if (cancelled || !el) return;
             if (!isPlayingRef.current) return;
             if (!audioStartPendingRef.current) return;   // already started
             try {
@@ -294,18 +293,48 @@ export function useTimelinePlayback() {
                 if (p) p.catch(() => { /* the transport handles a failed start */ });
             } catch (_) { /* the element is not seekable yet */ }
         };
-        el.addEventListener('canplay', onCanPlay);
+
+        (async () => {
+            try {
+                let fileUrl = null;
+                if (window.electronAPI?.getFileUrl) {
+                    fileUrl = await window.electronAPI.getFileUrl(audioPath);
+                }
+                if (!fileUrl) {
+                    const normalized = String(audioPath).replace(/\\/g, '/');
+                    fileUrl = 'file:///' + normalized.split('/').map((seg, idx) => idx === 0 ? seg : encodeURIComponent(seg)).join('/');
+                }
+                if (cancelled) return;
+                el = new Audio(fileUrl);
+                el.preload = 'auto';
+            } catch (e) {
+                console.warn('Timeline audio create failed:', e);
+                return;
+            }
+            if (cancelled) {
+                try { el.pause(); } catch (_) {}
+                return;
+            }
+            audioRef.current = el;
+            audioStartPendingRef.current = false;
+            el.addEventListener('canplay', onCanPlay);
+            // If the element became ready while we were setting up.
+            if (el.readyState >= 2) onCanPlay();
+        })();
 
         return () => {
-            el.removeEventListener('canplay', onCanPlay);
-            try { el.pause(); } catch (_) {}
+            cancelled = true;
+            if (el) {
+                el.removeEventListener('canplay', onCanPlay);
+                try { el.pause(); } catch (_) {}
+            }
             audioRef.current = null;
         };
     }, [audioPath]);
 
     // Route the track through the analyser + destination once the AudioContext
     // exists (it is created on the first user gesture), so FFT/LTC sync and the
-    // app output both see the music. The element itself is never rebuilt here â€”
+    // app output both see the music. The element itself is never rebuilt here —
     // only the media-source graph node is attached once. Windows Electron
     // creates the context suspended on the first gesture and resumes it async,
     // so the effect re-arms on the state transition to 'running' too.
@@ -361,8 +390,8 @@ export function useTimelinePlayback() {
 
     // Every routed DAC endpoint (ip+channel+type). Sent to the main process as
     // the "always-fed targets" list: while the laser toggle is on, Showbridge
-    // endpoints receive a continuous 30fps datagram stream â€” the idle dark frame
-    // even when no clip is active â€” so the DMA never idles and the first frame
+    // endpoints receive a continuous 30fps datagram stream — the idle dark frame
+    // even when no clip is active — so the DMA never idles and the first frame
     // of a clip fires immediately (EtherDream/Truwave-style).
     const getDacTargets = useCallback(() => {
         const s = stateRef.current;
@@ -458,7 +487,7 @@ export function useTimelinePlayback() {
                 // The worker reports the file's REAL frame count when a get-frame
                 // lands out of bounds. A persisted cue.totalFrames can lie (older
                 // saves, stale pastes), and the renderer keeps requesting the
-                // ever-growing index â€” logging errors every frame. Clamp every
+                // ever-growing index — logging errors every frame. Clamp every
                 // cue on that workerId so the warmer/buildCueFrame stop walking
                 // past the end of the file.
                 const n = Math.max(1, d.totalFrames || 0);
@@ -551,8 +580,8 @@ export function useTimelinePlayback() {
 
     // --- ILDA cache warmer --------------------------------------------------
     // Runs continuously (idle AND playing). Keeps the live frame cache filled
-    // slightly ahead of the playhead so the first play after a fresh restart â€”
-    // or a new scrub position â€” doesn't stutter while get-frame responses are
+    // slightly ahead of the playhead so the first play after a fresh restart —
+    // or a new scrub position — doesn't stutter while get-frame responses are
     // still in flight. Mirrors the active-cue pick + frame-index math used by
     // compileChannelFrame/buildCueFrame so it preheats exactly what playback
     // will ask for.
@@ -616,7 +645,7 @@ export function useTimelinePlayback() {
             const live = ildaLiveRef.current.get(liveKey);
             // The worker's get-frame response wraps points in a metadata object
             // { points: Float32Array, isTypedArray, segments }. Unwrap so we hand
-            // the compile/send path a canonical 8-float-per-point Float32Array â€”
+            // the compile/send path a canonical 8-float-per-point Float32Array —
             // shipping the wrapper down the DAC send path made Showbridge's
             // buildFrameChunks compute totalPoints = wrapper.length = undefined,
             // yielding NaN buffer sizes and a main-process RangeError crash.
@@ -664,12 +693,13 @@ export function useTimelinePlayback() {
         const active = (ch.cues || [])
             .map((id) => store.cues[id])
             .filter(Boolean);
-        const pick = selectActiveCue(active, t);
+        const activeCues = getActiveCues(active, t);
+        const pick = activeCues.length > 0 ? activeCues[activeCues.length - 1].c : null;
         let frame = null;
         if (pick) {
             // Generator clips are animated by per-channel gen lanes: curves
             // override the clip's range params (circle radius, square size,
-            // offset, ...) at this time â€” woven into buildCueFrame so preview
+            // offset, ...) at this time — woven into buildCueFrame so preview
             // and DAC output both use it.
             const genOverrides =
                 pick.type === 'GENERATOR'
@@ -678,6 +708,29 @@ export function useTimelinePlayback() {
             frame = buildCueFrame(pick, t, genOverrides);
         }
         if (!frame) return null;
+
+        // Two or more cues active at once on one channel (e.g. a chase running
+        // while a wave fades in): compose their frames instead of letting only
+        // the top-priority cue reach the DAC — the other shapes were silently
+        // dropped. Single-cue channels keep the untouched winner path above.
+        if (activeCues.length > 1) {
+            const clips = [];
+            for (const { c: cue } of activeCues) {
+                // Content frames only — legacy lanes / effects / intensity are
+                // applied ONCE to the composed frame below, so they cannot run
+                // twice over a merge.
+                let f = buildCueFrame(cue, t, cue.type === 'GENERATOR'
+                    ? buildGeneratorOverrides(chLanes, t, cue.generatorId, cue.generatorParams)
+                    : null);
+                if (f) {
+                    clips.push({ points: f, layerIndex: -(cue.layerPriority || 0), blend: BLEND.NORMAL });
+                }
+            }
+            const composed = composeChannelFrame(clips, resolvePointBudget(null, store.settings.fps || 30) || 1000, store.settings?.layerMergeMode || MERGE_MODE.OVERLAY);
+            // Never drop a channel to a blank frame because composition came
+            // back empty: fall back to the top source's frame.
+            frame = composed && composed.length > 0 ? composed : (clips.length > 0 ? clips[clips.length - 1].points : null);
+        }
 
         // Legacy scalar lanes (saved with a bare targetProperty) keep the old
         // fixed transform path. Modern effect-linked lanes are collected into a
@@ -691,9 +744,13 @@ export function useTimelinePlayback() {
         if (effects.length > 0) {
             const res = applyEffects({ points: frame, isTypedArray: true }, effects, {
                 time: t * 1000,
+                // Chase runs from the cue's start, not from the absolute timeline
+                // position: otherwise the same cue showed a different chase step
+                // every time it was placed later on the timeline.
+                chaseTime: pick ? Math.max(0, t - pick.startTime) : t,
                 effectStates: effectStatesRef.current,
                 // Channel-mode Delay/Chase distribute across the zone's actually
-                // assigned DAC channels â€” the timeline's equivalent of the main
+                // assigned DAC channels — the timeline's equivalent of the main
                 // app's "Track layers assigned DAC Channels".
                 assignedDacs: getChannelOutputs(ch),
                 // Chase's selectable clock (time/fps/bpm) reads the timeline's
@@ -721,7 +778,17 @@ export function useTimelinePlayback() {
         const optimizeOnPlayback = !!s.optimizeOnPlayback;
 
         for (const chId of order) {
-            const frame = compileChannelFrame(chId, t);
+            // One channel's compile must never take down the whole frame: if the
+            // merge or any per-channel step throws, skip just that channel and
+            // keep the rest flowing — an unguarded throw here killed the entire
+            // DAC push and every channel went dark at once.
+            let frame;
+            try {
+                frame = compileChannelFrame(chId, t);
+            } catch (e) {
+                console.error('[TimelinePlayback] channel compile failed — skipping channel', chId, e);
+                continue;
+            }
             if (!frame) continue;
             // Keep the channel frame (before the per-output fan-out) so the
             // editor preview can show the very same picture the DAC gets
@@ -742,14 +809,23 @@ export function useTimelinePlayback() {
             // Invert is per output so a wing (e.g. right laser) can flip while
             // its mirror-zone twin (left laser) stays native. Each output then
             // receives the main app's per-output DAC settings (dimmer, output
-            // area scale/crop, safety-zone blanking, PPS target) â€” the same
+            // area scale/crop, safety-zone blanking, PPS target) — the same
             // `applyOutputProcessing`/PPS resolution the grid path uses, so the
             // timeline drives the same hardware behavior the main app promises.
+            // Layer priority of this channel's winning cue, in the layerMerge
+            // convention (lower layerIndex = on top). Sources that merge into
+            // the same DAC output use it to decide who draws over whom.
+            const chCues = (store.channels[chId]?.cues || [])
+                .map((id) => store.cues[id])
+                .filter(Boolean);
+            const activeForMerge = getActiveCues(chCues, t);
+            const topCue = activeForMerge.length > 0 ? activeForMerge[activeForMerge.length - 1].c : null;
+            const channelLayerIndex = topCue ? -(topCue.layerPriority || 0) : 0;
             const outFrames = [];
             for (const out of uniq) {
                 // A channel-mode Delay/Chase produces a concatenated buffer plus a
                 // per-DAC slice map (keyed by the output's position in the assigned
-                // order) â€” each DAC must receive only its own share, exactly like the
+                // order) — each DAC must receive only its own share, exactly like the
                 // main app's per-channel fan-out. Outputs outside the map get a blank
                 // frame instead of the whole concatenation.
                 let chanFrame = frame;
@@ -776,7 +852,7 @@ export function useTimelinePlayback() {
                     ? flipPoints(chanFrame, flipX, flipY)
                     : chanFrame;
 
-                // Preset / PPS resolution first â€” the optimizer needs the point
+                // Preset / PPS resolution first — the optimizer needs the point
                 // budget, and the budget is per output (each wing of a zone can
                 // sit on a different preset).
                 const preset = settings?.ppsPreset && getPreset(settings.ppsPreset)
@@ -863,14 +939,17 @@ export function useTimelinePlayback() {
                 };
                 if (settings?.targetMode) options.targetMode = settings.targetMode;
 
-                outFrames.push({ out, outFrame, options, budget });
+                outFrames.push({ out, outFrame, options, budget, layerIndex: channelLayerIndex });
             }
 
             // A channel-mode Delay/Chase intentionally gives each DAC a shifted
             // slice of the buffer, so its per-output lengths are part of the
-            // effect and are left alone - including the fixed-length padding
-            // below and the cross-output padding after it.
-            const distributed = !!(frame && frame._channelDistributions && frame._channelDistributions.size > 0);
+            // effect. The budget padding below still applies: padFrameForOutput
+            // only APPENDS blanked hold points to the tail (never shrinks or
+            // shifts content), so short slices (e.g. a 34-point ILDA frame
+            // chopped into per-DAC shares) get the same fixed budget as any
+            // full frame. Without it, those slices reached the IDN unpadded and
+            // the laser never lit with a chase active.
 
             // A frame's LENGTH is its playback time. An IDN player consumes the
             // points of a frame at the scanner rate, so a frame of 480 points
@@ -880,10 +959,8 @@ export function useTimelinePlayback() {
             // carry the same points, stay in sync while animated generators
             // slowly walk out of time. Pad every frame to the same fixed
             // budget so each frame lasts the same 1/fps, whatever the content.
-            if (!distributed) {
-                for (const entry of outFrames) {
-                    entry.outFrame = padFrameToCount(entry.outFrame, entry.budget);
-                }
+            for (const entry of outFrames) {
+                entry.outFrame = padFrameForOutput(entry.outFrame, entry.out.type, entry.budget);
             }
 
             // Every output of one track must receive the SAME number of points
@@ -895,10 +972,13 @@ export function useTimelinePlayback() {
             // rates and visibly drift apart within seconds. Pad the shorter
             // frames with blanked hold points at the last position so all
             // channels play for exactly the same time.
-            const counts = outFrames.map(({ outFrame }) =>
+            // Showbridge frames are always built to PTS_FULL in the main
+            // process, so they do not need renderer-side length matching.
+            const padTargets = outFrames.filter(({ out }) => !isShowbridgeOutput(out.type));
+            const counts = padTargets.map(({ outFrame }) =>
                 outFrame ? Math.floor((outFrame.length || 0) / (Array.isArray(outFrame) ? 1 : 8)) : 0
             );
-            const targetCount = !distributed && outFrames.length > 1 ? Math.max(0, ...counts) : 0;
+            const targetCount = counts.length > 1 ? Math.max(0, ...counts) : 0;
             if (targetCount > 0 && counts.some((c) => c !== targetCount) && !paddedChannelsLogged.has(chId)) {
                 paddedChannelsLogged.add(chId);
                 console.log(`[TimelinePlayback] channel ${chId}: outputs produced different frame lengths [${counts.join(', ')}] points - padding to ${targetCount} so they stay in sync`);
@@ -926,21 +1006,94 @@ export function useTimelinePlayback() {
                 }
             }
 
-            for (const { out, outFrame, options } of outFrames) {
-                frames[`${out.ip}:${out.channel}`] = {
-                    points: targetCount > 0 ? padFrameToCount(outFrame, targetCount) : outFrame,
+            for (const { out, outFrame, options, budget, layerIndex: srcLayerIndex } of outFrames) {
+                const key = `${out.ip}:${out.channel}`;
+                const entry = {
+                    points: padFrameForOutput(outFrame, out.type, targetCount),
                     ip: out.ip,
                     channel: out.channel,
                     type: out.type || 'EtherDream',
                     options,
+                    layerIndex: srcLayerIndex ?? channelLayerIndex,
+                    blend: BLEND.NORMAL,
                 };
+                const prev = frames[key];
+                frames[key] = prev
+                    ? {
+                        ...entry,
+                        // A second timeline track resolved to the same DAC output
+                        // (two shapes aimed at one channel). MERGE the frames here
+                        // instead of letting the later one overwrite and drop the
+                        // earlier track's shape — the same composition the grid /
+                        // Show-Control path already does for stacked clips. If the
+                        // composition ever comes back empty we keep the first source
+                        // so the channel is never left without content.
+                        points: (() => {
+                            try {
+                                // The source frames are padded to their full frame
+                                // length BEFORE this merge (blank hold tails). Feeding
+                                // those padded frames into the composer would fill the
+                                // budget with dead air — the reducer keeps blanks
+                                // unconditionally and then deletes every lit point,
+                                // leaving a fully dark frame. Merge the content only;
+                                // the result is padded back up below.
+                                const trimmedPrev = trimTrailingBlanks(prev.points);
+                                const trimmedEntry = trimTrailingBlanks(entry.points);
+                                const merged = mergeSourceFrames(
+                                    [
+                                        { points: trimmedPrev, layerIndex: prev.layerIndex, blend: prev.blend },
+                                        { points: trimmedEntry, layerIndex: entry.layerIndex, blend: entry.blend },
+                                    ],
+                                    budget,
+                                    store.settings?.layerMergeMode || MERGE_MODE.OVERLAY,
+                                );
+                                // If composition came back empty or fully blanked we
+                                // keep the first track's frame — better one shape than
+                                // none.
+                                const base = merged && hasLitPoints(merged) ? merged : prev.points;
+                                // Composition re-layers points and can change the point
+                                // count outright (overlay culling drops covered samples),
+                                // so the merged frame must be re-padded to the frame
+                                // length the sources had before composing. Shipping a
+                                // composed frame that is shorter than a regular frame
+                                // desynchronizes the DAC's frame timing and the channel
+                                // ends up dark — the "merged channels go blank" case.
+                                const sourceCount = Math.max(1, Math.floor(prev.points.length / 8));
+                                const finalFrame = padFrameForOutput(base, out.type, sourceCount);
+                                if (!mergedOutputsLogged.has(key)) {
+                                    mergedOutputsLogged.add(key);
+                                    let lit = 0;
+                                    for (let i = 0; i < finalFrame.length / 8; i++) {
+                                        if (finalFrame[i * 8 + 6] === 0) lit++;
+                                    }
+                                    console.log(`[TimelinePlayback] merged output ${key}: ${lit} lit points / ${finalFrame.length / 8} total (mode=${store.settings?.layerMergeMode || 'overlay'}, budget=${budget})`);
+                                }
+                                return finalFrame;
+                            } catch (e) {
+                                // Never let a merge failure take the output down: fall back
+                                // to the first track's frame.
+                                console.error('[TimelinePlayback] merge failed for output', key, e);
+                                return prev.points;
+                            }
+                        })(),
+                    }
+                    : entry;
             }
         }
         return frames;
     }, [compileChannelFrame]);
 
     const push = useCallback((t) => {
-        const frames = compile(t);
+        // A failure anywhere in frame compilation must never kill the render
+        // loop — without this the DAC push died silently and every channel went
+        // dark until the page was reloaded.
+        let frames;
+        try {
+            frames = compile(t);
+        } catch (e) {
+            console.error('[TimelinePlayback] compile failed — skipping frame', e);
+            return;
+        }
         if (!window.electronAPI) return;
         if (Object.keys(frames).length > 0) {
             window.electronAPI.send('dac-frame-update', frames);
@@ -950,10 +1103,10 @@ export function useTimelinePlayback() {
     // --- Clock --------------------------------------------------------------
     // Internal: the rAF wall clock owns the playhead, so it always advances
     // while playing even if the timeline audio element stalls or is paused. The
-    // track's own clock is re-seeked to the playhead each frame it drifts â€”
+    // track's own clock is re-seeked to the playhead each frame it drifts —
     // audio follows the transport, it never owns it. External: while a signal
     // is present the playhead tracks the sync source (with sub-frame
-    // extrapolation between updates), even when paused â€” so the ruler/preview
+    // extrapolation between updates), even when paused — so the ruler/preview
     // always reflects the show clock. If an external source is selected but no
     // signal is arriving yet, the wall clock keeps the transport running while
     // playing (the head snaps to the show clock the moment a signal appears).
@@ -992,7 +1145,7 @@ export function useTimelinePlayback() {
                     // Velocity = moving average of (target delta / wall time
                     // between samples). ~30 Hz absolute-position packets yield the
                     // true motion (including reverse); the beat-stepped fallback
-                    // lands at roughly Â±1. Slow samples carry the whole step, so
+                    // lands at roughly ±1. Slow samples carry the whole step, so
                     // trust the estimate more the longer between publishes.
                     if (target !== lastExtTargetRef.current) {
                         const tMs = performance.now();
@@ -1185,7 +1338,7 @@ export function useTimelinePlayback() {
         // never rewind it.
         if (!following && playheadRef.current >= end) seek(anchorRef.current);
         // When using external timecode, only start playback if the timecode
-        // signal is actively running â€” timecode is the master control.
+        // signal is actively running — timecode is the master control.
         // For internal sync, start immediately as before.
         const shouldPlay = !external || following;
         if (!shouldPlay) {
@@ -1196,10 +1349,17 @@ export function useTimelinePlayback() {
         }
         isPlayingRef.current = true;
         setIsPlaying(true);
+        // A fresh play start: the push-rate gate below (floor(t * fps) vs the
+        // last pushed frame index) must be re-armed, otherwise the first one
+        // or two frames are skipped when you press play at a playhead whose
+        // frame index was already pushed — e.g. pressing play right on top of
+        // a short clip.
+        lastPushedFrameRef.current = -1;
+        lastPushedT.current = Math.max(-1e100, playheadRef.current - 0.001);
 
         // Start (or restart) the timeline audio from the playhead. The rAF
         // wall clock owns the transport, so a slow/stalled element can't stall
-        // playback â€” it's only re-seeked when it drifts.
+        // playback — it's only re-seeked when it drifts.
         const el = audioRef.current;
         if (el) {
             audioClockRef.current = true;
@@ -1285,8 +1445,8 @@ export function useTimelinePlayback() {
         const dacs = getDacIps();
         if (on) {
             // Register the always-fed endpoints and start the main-process 30fps
-            // send loop (idempotent). The loop starts NOW â€” before any clip is
-            // active â€” and immediately streams dark idle frames (Showbridge) so
+            // send loop (idempotent). The loop starts NOW — before any clip is
+            // active — and immediately streams dark idle frames (Showbridge) so
             // the DACs are warm and responsive the moment frame data arrives.
             api.send('dac-set-targets', getDacTargets());
             api.send('start-dac-send-loop');
@@ -1327,7 +1487,7 @@ export function useTimelinePlayback() {
     // Live preview: compile just the given channel at `t` (no DAC send). The
     // editor's preview canvas calls this every animation frame. allowUnrouted
     // means a track with no DAC assigned (or the laser toggle off) still gets a
-    // compiled frame â€” preview reflects the cue, not the routing/hardware state.
+    // compiled frame — preview reflects the cue, not the routing/hardware state.
     // Note: audibility (mute/solo) is still honored so a muted track previews dark.
     const previewFrame = useCallback(
         (channelId, t) => compileChannelFrame(channelId, t, { allowUnrouted: true }),
@@ -1343,7 +1503,7 @@ export function useTimelinePlayback() {
         [],
     );
 
-    // True while following a live external source that is actually running â€”
+    // True while following a live external source that is actually running —
     // lets the transport UI reflect the master clock (e.g. the CDJ's play state).
     const externalRunning =
         sync.source !== 'internal' && !!sync.signal && !!sync.running;
