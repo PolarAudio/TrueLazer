@@ -285,6 +285,7 @@ contextBridge.exposeInMainWorld(
   setAbletonLinkSettings: (settings) => ipcRenderer.invoke('set-abletonlink-settings', settings),
   getAbletonLinkStatus: () => ipcRenderer.invoke('get-abletonlink-status'),
   setAbletonLinkTempo: (bpm) => ipcRenderer.invoke('set-abletonlink-tempo', bpm),
+  resetAbletonLink: () => ipcRenderer.invoke('reset-abletonlink'),
   // DJ-Link display: cover art arrives on its own channel because
   // a data URL is far too big to re-send on every status packet.
   onDjLinkArtwork: (callback) => {

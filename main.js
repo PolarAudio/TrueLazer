@@ -2894,11 +2894,11 @@ function createWindow() {
   let abletonLinkLastStatus = null;
 
   const getAbletonLinkStatus = () => {
-    if (!abletonLinkInstance) {
-      return { enabled: false, bpm: 120, peers: 0, playing: false, beat: 0, phase: 0, quantum: abletonlinkSettings?.quantum || 4 };
+    const quantum = Math.max(1, Number(abletonlinkSettings?.quantum) || 4);
+    if (!abletonLinkInstance || !abletonLinkStarted) {
+      return { enabled: false, bpm: 120, peers: 0, playing: false, beat: 0, phase: 0, quantum };
     }
     try {
-      const quantum = Math.max(1, Number(abletonlinkSettings?.quantum) || 4);
       return {
         enabled: !!abletonLinkInstance.isEnabled(),
         bpm: Number(abletonLinkInstance.getTempo()) || 120,
@@ -2909,7 +2909,7 @@ function createWindow() {
         quantum,
       };
     } catch (e) {
-      return { enabled: false, bpm: 120, peers: 0, playing: false, beat: 0, phase: 0, quantum: abletonlinkSettings?.quantum || 4, error: e.message };
+      return { enabled: false, bpm: 120, peers: 0, playing: false, beat: 0, phase: 0, quantum, error: e.message };
     }
   };
 
@@ -2988,6 +2988,17 @@ function createWindow() {
       try { abletonLinkInstance.setTempo(v); } catch (_) { }
       broadcastAbletonLinkStatus(true);
     }
+    return { success: true };
+  });
+  ipcMain.handle('reset-abletonlink', () => {
+    try {
+      stopAbletonLinkListener();
+      abletonLinkInstance = null;
+      abletonLinkStarted = false;
+      if (abletonlinkSettings?.enabled) {
+        startAbletonLinkListener();
+      }
+    } catch (_) { }
     return { success: true };
   });
 
