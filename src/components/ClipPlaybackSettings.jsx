@@ -11,7 +11,8 @@ const ClipPlaybackSettings = ({ settings, onUpdate, uiState, onUpdateUiState }) 
     speedMultiplier = 1,
     fps = 30,
     direction = 'forward',
-    style = 'loop'
+    style = 'loop',
+    launchQuantize = 'off'
   } = settings || {};
 
   const collapsedPanels = uiState?.collapsedPanels || {};
@@ -148,6 +149,25 @@ const ClipPlaybackSettings = ({ settings, onUpdate, uiState, onUpdateUiState }) 
             </div>
           </div>
         )}
+
+        <div className="control-group" style={{ marginTop: '12px' }}>
+          <label>{t('clipPlayback.launchQuantize')}</label>
+          <div className="value-adjuster">
+            <select
+              value={launchQuantize}
+              onChange={(e) => onUpdate({ launchQuantize: e.target.value })}
+              style={{ width: '100%' }}
+            >
+              <option value="off">{t('clipPlayback.quantizeOff')}</option>
+              <option value="1/4">1/4 Beat</option>
+              <option value="1/2">1/2 Beat</option>
+              <option value="1">1 Beat</option>
+              <option value="bar">1 Bar</option>
+              <option value="2bar">2 Bars</option>
+              <option value="4bar">4 Bars</option>
+            </select>
+          </div>
+        </div>
 
         <div className="playback-direction-style" style={{ marginTop: '16px', paddingTop: '16px', borderTop: '1px solid #333' }}>
           <label>{t('ui.in_development_experimental')}</label>

@@ -129,17 +129,18 @@ function discoverDacs(timeout = 2000, networkInterfaceIp) {
     discoverySocket.on('message', (msg, rinfo) => {
       if (msg.readUInt8(0) === IDNCMD_SCAN_RESPONSE) {
         const response = parseScanResponse(msg, rinfo);
-        if (response && !discoveredDacs.has(response.unitID)) {
-          discoveredDacs.set(response.unitID, response);
+        const dedupeKey = response ? (response.ip || response.unitID) : null;
+        if (response && dedupeKey && !discoveredDacs.has(dedupeKey)) {
+          discoveredDacs.set(dedupeKey, response);
 
-          // If we found a device, we can resolve soon (give a bit of time for others)
-          if (!resolveTimeout) {
-            console.log(`[IDN] Device found, settling scan...`);
-            resolveTimeout = setTimeout(() => {
-              cleanup();
-              resolve(Array.from(discoveredDacs.values()));
-            }, 500); // 500ms settle time after first discovery
-          }
+          // If we found a device, wait a bit for others. Reset the settle timer on
+          // every new device so multi-IP endpoints (e.g. Beam visualizer) are all collected.
+          console.log(`[IDN] Device found (${response.ip}), settling scan...`);
+          if (resolveTimeout) clearTimeout(resolveTimeout);
+          resolveTimeout = setTimeout(() => {
+            cleanup();
+            resolve(Array.from(discoveredDacs.values()));
+          }, 500); // 500ms settle time after last discovery
         }
       }
     });

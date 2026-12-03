@@ -39,6 +39,7 @@ const Clip = ({
   onLabelClick,
   isSelected,
   isActive,
+  isPendingLaunch = false,
   ildaParserWorker,
   onDropDac, // New prop for handling DAC drops
   onLinkDjTrack, // Bind this clip to a song loaded on a DJ deck
@@ -283,7 +284,7 @@ const Clip = ({
 
   return (
     <div
-      className={`clip ${isDragging ? 'dragging' : ''} ${isLinkTarget ? 'link-target' : ''} ${isActive ? 'active-clip' : ''} `} onDragEnter={handleDragEnter}
+      className={`clip ${isDragging ? 'dragging' : ''} ${isLinkTarget ? 'link-target' : ''} ${isActive ? 'active-clip' : ''} ${isPendingLaunch ? 'pending-launch' : ''}`} onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
@@ -365,6 +366,11 @@ const Clip = ({
                     style={djLinkDot ? { background: djLinkDot, boxShadow: `0 0 5px ${djLinkDot}` } : undefined}
                   />
                   {djLink.follow === 'position' ? 'POS' : t('ui.loop')}
+                </p>
+              )}
+              {isPendingLaunch && (
+                <p className="clip_icons clip_pending_badge" title={t('clip.pendingLaunchQuantized')}>
+                  Q
                 </p>
               )}
             </>

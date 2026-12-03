@@ -6175,6 +6175,9 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
     };
 
     const handleDeactivateLayerClips = useCallback((layerIndex) => {
+        const pending = pendingQuantizedActivationsRef.current.get(layerIndex);
+        if (pending) { clearTimeout(pending.timeoutId); pendingQuantizedActivationsRef.current.delete(layerIndex); }
+        setPendingQuantizedByLayer(prev => { if (!prev[layerIndex]) return prev; const n = { ...prev }; delete n[layerIndex]; return n; });
         stopAudio(layerIndex); // Stop audio for this layer
         if (activeClipIndexesRef.current) activeClipIndexesRef.current[layerIndex] = null;
         // Deferred render: the output loop reads the ref (updated above) synchronously,
@@ -6183,6 +6186,9 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
     }, [stopAudio]);
 
     const handleClearAllActive = useCallback(() => {
+        pendingQuantizedActivationsRef.current.forEach((p) => clearTimeout(p.timeoutId));
+        pendingQuantizedActivationsRef.current.clear();
+        setPendingQuantizedByLayer({});
         stopAllAudio(); // Stop all audio
         if (activeClipIndexesRef.current) activeClipIndexesRef.current.fill(null);
         dispatch({ type: 'CLEAR_ALL_ACTIVE_CLIPS' });
@@ -6214,6 +6220,9 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
     }, [pauseAllAudio]);
 
     const handleStop = useCallback(() => {
+        pendingQuantizedActivationsRef.current.forEach((p) => clearTimeout(p.timeoutId));
+        pendingQuantizedActivationsRef.current.clear();
+        setPendingQuantizedByLayer({});
         resetAllAudio();
         pauseAllAudio();
         // Clear delay/chase history so the next play activates cleanly per-channel
@@ -6373,6 +6382,93 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
         dispatch({ type: 'SET_SELECTED_CLIP', payload: { layerIndex, colIndex: hasContent ? stickyCol : null } });
     }, [dispatch]);
 
+    const abletonLinkStatusRef = useRef(null);
+    const prolinkStatusRef = useRef(null);
+    const stagelinqStatusRef = useRef(null);
+    const tcnetBeatClockRef = useRef({ marker: 0, anchorTime: 0, bpm: 120 }); // TCNet has no playhead seconds
+    const pendingQuantizedActivationsRef = useRef(new Map()); // layerIndex -> timeoutId
+    const [pendingQuantizedByLayer, setPendingQuantizedByLayer] = useState({}); // layerIndex -> {colIndex,pageIdx}
+    const handleActivateClickRef = useRef(null);
+
+    const clearPendingQuantizedActivation = useCallback((layerIndex) => {
+        const pending = pendingQuantizedActivationsRef.current.get(layerIndex);
+        if (pending) {
+            clearTimeout(pending.timeoutId);
+            pendingQuantizedActivationsRef.current.delete(layerIndex);
+        }
+        setPendingQuantizedByLayer(prev => {
+            if (!prev[layerIndex]) return prev;
+            const next = { ...prev };
+            delete next[layerIndex];
+            return next;
+        });
+    }, []);
+
+    const getLaunchQuantizeDelayMs = useCallback((quantize) => {
+        if (!quantize || quantize === 'off') return 0;
+        const source = bpmSourceRef.current;
+        const linkSt = abletonLinkStatusRef.current;
+        const beatsPerBar = source === 'abletonlink' ? Math.max(1, Number(linkSt?.quantum) || 4) : 4;
+        const quantBeats = ({ '1/4': 0.25, '1/2': 0.5, '1': 1, 'bar': beatsPerBar, '2bar': beatsPerBar * 2, '4bar': beatsPerBar * 4 })[quantize];
+        if (!quantBeats || !Number.isFinite(quantBeats)) return 0;
+
+        const resolveDelay = (absoluteBeat, bpmValue) => {
+            const bpm = Math.max(1, Number(bpmValue) || Number(bpmRef.current) || 120);
+            const secPerBeat = 60 / bpm;
+            const phaseBeats = ((absoluteBeat % quantBeats) + quantBeats) % quantBeats;
+            const remainingBeats = phaseBeats < 0.001 ? 0 : (quantBeats - phaseBeats);
+            return Math.max(0, remainingBeats * secPerBeat * 1000);
+        };
+
+        if (source === 'abletonlink' && linkSt && typeof linkSt.beat === 'number') {
+            return resolveDelay(Number(linkSt.beat) || 0, linkSt.bpm);
+        }
+
+        if (source === 'prolink') {
+            const st = prolinkStatusRef.current;
+            const bpm = Number(st?.effectiveBpm || st?.bpm) || Number(bpmRef.current) || 120;
+            if (st && typeof st.seconds === 'number' && Number.isFinite(st.seconds)) {
+                return resolveDelay(st.seconds / (60 / Math.max(1, bpm)), bpm);
+            }
+        }
+
+        if (source === 'stagelinq') {
+            const st = stagelinqStatusRef.current;
+            const bpm = Number(st?.effectiveBpm || st?.bpm) || Number(bpmRef.current) || 120;
+            if (st && typeof st.seconds === 'number' && Number.isFinite(st.seconds)) {
+                return resolveDelay(st.seconds / (60 / Math.max(1, bpm)), bpm);
+            }
+        }
+
+        if (source === 'tcnet') {
+            const clk = tcnetBeatClockRef.current;
+            const bpm = Math.max(1, Number(clk?.bpm) || Number(bpmRef.current) || 120);
+            const secPerBeat = 60 / bpm;
+            if (clk && Number(clk.marker) > 0 && Number(clk.anchorTime) > 0) {
+                const ageMs = performance.now() - Number(clk.anchorTime);
+                // If beat markers have gone stale, avoid extrapolating a drifting phase.
+                if (clk.running !== false || ageMs < 2000) {
+                    const elapsedBeats = ageMs / (secPerBeat * 1000);
+                    const absoluteBeat = (Number(clk.marker) - 1) + Math.max(0, elapsedBeats);
+                    // TCNet gives beat-in-bar markers (1-4). This is phase-accurate for <= 1 bar quantize.
+                    // For multi-bar quantize, fall back to wall-clock because bar index is unknown.
+                    if (quantBeats <= 4) {
+                        return resolveDelay(absoluteBeat, bpm);
+                    }
+                }
+            }
+        }
+
+        // Fallback: BPM-based wall-clock grid (no external phase available).
+        const bpm = Math.max(1, Number(bpmRef.current) || 120);
+        const secPerBeat = 60 / bpm;
+        const nowSec = performance.now() / 1000;
+        const quantumSec = quantBeats * secPerBeat;
+        const phaseSec = ((nowSec % quantumSec) + quantumSec) % quantumSec;
+        const remainingSec = phaseSec < 0.001 ? 0 : (quantumSec - phaseSec);
+        return Math.max(0, remainingSec * 1000);
+    }, []);
+
     const handleActivateClick = useCallback((layerIndex, colIndex, isPress = true, opts = {}) => {
         // A deck link can target a clip on any page (the show is driven by the
         // DJ, not by whichever page the operator happens to be looking at), so
@@ -6478,6 +6574,31 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
             }
         }
 
+        // Transport quantize: delay clip activation to the next beat/bar boundary.
+        // Per-clip setting from Clip Playback; derived from BPM/Link source.
+        if (!opts.fromDjLink && !opts.fromQuantized && isPress) {
+            const q = clip?.playbackSettings?.launchQuantize || 'off';
+            const delayMs = getLaunchQuantizeDelayMs(q);
+            if (q && q !== 'off' && delayMs > 1) {
+                clearPendingQuantizedActivation(layerIndex);
+                const timeoutId = setTimeout(() => {
+                    pendingQuantizedActivationsRef.current.delete(layerIndex);
+                    setPendingQuantizedByLayer(prev => {
+                        if (!prev[layerIndex]) return prev;
+                        const n = { ...prev };
+                        delete n[layerIndex];
+                        return n;
+                    });
+                    const fn = handleActivateClickRef.current;
+                    if (fn) fn(layerIndex, colIndex, true, { ...opts, fromQuantized: true });
+                }, delayMs);
+                pendingQuantizedActivationsRef.current.set(layerIndex, { timeoutId, colIndex, pageIdx });
+                setPendingQuantizedByLayer(prev => ({ ...prev, [layerIndex]: { colIndex, pageIdx } }));
+                return;
+            }
+        }
+        clearPendingQuantizedActivation(layerIndex);
+
         // New activation for this layer: reset the delay/chase frame history for this
         // clip's effects (and the layer effects that ride along). Without this, a
         // freshly re-activated clip instantly lights every channel from stale echoes
@@ -6563,7 +6684,8 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                 }
             }
         }
-    }, [handleDeactivateLayerClips, playAudio, stopAudio, handleClipPreview]);
+    }, [handleDeactivateLayerClips, playAudio, stopAudio, handleClipPreview, getLaunchQuantizeDelayMs, clearPendingQuantizedActivation]);
+    handleActivateClickRef.current = handleActivateClick;
 
     // -------------------------------------------------------------------------
     // DJ-Link Clip Transport
@@ -7285,6 +7407,8 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
     *      Defaults to 'tap' so nothing changes until the user flips the toggle. - */
     const [bpmSource, setBpmSource] = useState('tap');
     const handleBpmSourceChange = useCallback((src) => setBpmSource(src === 'tcnet' ? 'tcnet' : src === 'prolink' ? 'prolink' : src === 'stagelinq' ? 'stagelinq' : src === 'abletonlink' ? 'abletonlink' : 'tap'), []);
+    const bpmSourceRef = useRef(bpmSource);
+    useEffect(() => { bpmSourceRef.current = bpmSource; }, [bpmSource]);
     // Only dispatch a SET_BPM when the sourced value actually changes — the CDJ
     // reports on every status packet, and re-rendering the whole show on an
     // unchanged BPM is wasted work (and stalls the UI frame rate).
@@ -7348,11 +7472,20 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
         let cancelled = false;
         const off = window.electronAPI.onTcnetTimecode((tc) => {
             if (cancelled) return;
+            const marker = Number(tc?.beats?.L1 || tc?.beat || 0);
+            const bpm = Number(tc?.bpm) || 0;
+            const prev = tcnetBeatClockRef.current;
+            if (marker > 0 && marker !== prev.marker) {
+                tcnetBeatClockRef.current = { marker, anchorTime: performance.now(), bpm: bpm || prev.bpm || 120, running: !!tc?.running };
+            } else if (bpm > 0) {
+                tcnetBeatClockRef.current = { ...prev, bpm, running: !!tc?.running };
+            }
             feedBpm(tc?.bpm, dispatch);
         });
         return () => {
             cancelled = true;
             feedBpm.cancel();
+            tcnetBeatClockRef.current = { marker: 0, anchorTime: 0, bpm: 120 };
             off();
         };
     }, [dispatch, bpmSource]);
@@ -7371,11 +7504,13 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
         const feedBpm = createBpmFeeder(lastProlinkBpmRef);
         const off = window.electronAPI.onProlinkState((st) => {
             if (cancelled) return;
+            prolinkStatusRef.current = st || null;
             feedBpm(st?.bpm || st?.effectiveBpm, dispatch);
         });
         return () => {
             cancelled = true;
             feedBpm.cancel();
+            prolinkStatusRef.current = null;
             off();
         };
     }, [dispatch, bpmSource]);
@@ -7394,11 +7529,13 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
         const feedBpm = createBpmFeeder(lastStagelinqBpmRef);
         const off = window.electronAPI.onStagelinqState((st) => {
             if (cancelled) return;
+            stagelinqStatusRef.current = st || null;
             feedBpm(st?.bpm || st?.effectiveBpm, dispatch);
         });
         return () => {
             cancelled = true;
             feedBpm.cancel();
+            stagelinqStatusRef.current = null;
             off();
         };
     }, [dispatch, bpmSource]);
@@ -7415,11 +7552,13 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
         const feedBpm = createBpmFeeder(lastAbletonLinkBpmRef);
         const off = window.electronAPI.onAbletonLinkStatus((st) => {
             if (cancelled) return;
+            abletonLinkStatusRef.current = st || null;
             feedBpm(st?.bpm, dispatch);
         });
         return () => {
             cancelled = true;
             feedBpm.cancel();
+            abletonLinkStatusRef.current = null;
             off();
         };
     }, [dispatch, bpmSource]);
@@ -8670,6 +8809,7 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                                                                 cycleEnabled={thumbCycleEnabled}
                                                                 onActivateClick={handleActivateClick}
                                                                 isActive={isActive}
+                                                                isPendingLaunch={pendingQuantizedByLayer[layerIndex]?.pageIdx === pageIdx && pendingQuantizedByLayer[layerIndex]?.colIndex === colIndex}
                                                                 onUnsupportedFile={showNotification}
                                                                 onDropEffect={handleDropEffectOnClip}
                                                                 onDropGenerator={handleDropGenerator}

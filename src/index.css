@@ -3055,6 +3055,30 @@ div[data-mappable-id^='quick_btn_'].unassigned:hover {
   flex: none;
 }
 
+.clip.pending-launch {
+  outline: 1px dashed var(--theme-color);
+  animation: pending-launch-pulse 0.8s ease-in-out infinite alternate;
+}
+
+@keyframes pending-launch-pulse {
+  from { outline-color: var(--theme-color); }
+  to { outline-color: rgba(255, 255, 255, 0.25); }
+}
+
+.clip_pending_badge {
+  top: 2px;
+  right: 2px;
+  padding: 1px 3px;
+  font-size: 8px;
+  font-weight: bold;
+  line-height: 1;
+  color: #000;
+  background: var(--theme-color);
+  border-radius: 2px;
+  pointer-events: none;
+  z-index: 5;
+}
+
 .ndi-item {
   background-color: #004a99 !important;
   color: white;
