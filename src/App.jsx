@@ -43,6 +43,7 @@ import AboutWindow from './components/aboutWindow';
 import UserManual from './components/UserManual';
 import ReportWindow from './components/ReportWindow';
 import UpdateWindow from './components/UpdateWindow';
+import WhatsNewWindow from './components/WhatsNewWindow';
 import { useIldaParserWorker } from './contexts/IldaParserWorkerContext';
 import { useThumbnailWorker } from './contexts/ThumbnailWorkerContext';
 import { useGeneratorWorker } from './contexts/GeneratorWorkerContext';
@@ -2414,6 +2415,8 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
         setCurrentPage(page);
     }, []);
     const [showAboutWindow, setShowAboutWindow] = useState(false);
+    const [showWhatsNewWindow, setShowWhatsNewWindow] = useState(false);
+    const [whatsNewVersion, setWhatsNewVersion] = useState('');
     const [showUserManual, setShowUserManual] = useState(false);
     // The auto-updater's state, pushed from the main process: { phase, version,
     // percent, error }. Null means there is nothing to show.
@@ -5289,6 +5292,9 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                     dispatch({ type: 'SET_WORLD_OUTPUT_ACTIVE', payload: false });
                 } else if (action === 'about') {
                     setShowAboutWindow(true);
+                } else if (action === 'whats-new') {
+                    setWhatsNewVersion('');
+                    setShowWhatsNewWindow(true);
                 } else if (action === 'user-manual') {
                     setShowUserManual(true);
                 } else if (action === 'report-bug') {
@@ -5383,6 +5389,30 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
             if (unlistenUpdateStatus) unlistenUpdateStatus();
         };
     }, []); // Empty dependency array so it only runs once on mount
+
+    // Show "What's New" once per new app version.
+    useEffect(() => {
+        let cancelled = false;
+        (async () => {
+            try {
+                const [appInfo, lastSeen] = await Promise.all([
+                    window.electronAPI?.getAppInfo?.(),
+                    window.electronAPI?.getLastSeenWhatsNewVersion?.(),
+                ]);
+                const current = appInfo?.version || '';
+                if (!cancelled && current) {
+                    if (!lastSeen) {
+                        // First install: mark current version as seen without showing popup.
+                        await window.electronAPI?.setLastSeenWhatsNewVersion?.(current);
+                    } else if (lastSeen !== current) {
+                        setWhatsNewVersion(current);
+                        setShowWhatsNewWindow(true);
+                    }
+                }
+            } catch (_) { /* ignore */ }
+        })();
+        return () => { cancelled = true; };
+    }, []);
 
     // The main process asks before it quits the app - which is what the
     // auto-updater does when it restarts into a new version, and what closing
@@ -8536,6 +8566,18 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                     <AboutWindow
                         show={showAboutWindow}
                         onClose={() => setShowAboutWindow(false)}
+                    />
+                    <WhatsNewWindow
+                        show={showWhatsNewWindow}
+                        version={whatsNewVersion}
+                        onClose={async () => {
+                            try {
+                                const info = await window.electronAPI?.getAppInfo?.();
+                                const v = whatsNewVersion || info?.version || '';
+                                if (v) await window.electronAPI?.setLastSeenWhatsNewVersion?.(v);
+                            } catch (_) { /* ignore */ }
+                            setShowWhatsNewWindow(false);
+                        }}
                     />
                     <UserManual
                         show={showUserManual}

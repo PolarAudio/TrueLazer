@@ -109,6 +109,8 @@ contextBridge.exposeInMainWorld(
   // Settings
   getAllSettings: () => ipcRenderer.invoke('get-all-settings'),
   setRenderSettings: (settings) => ipcRenderer.invoke('set-render-settings', settings),
+  getLastSeenWhatsNewVersion: () => ipcRenderer.invoke('get-last-seen-whats-new-version'),
+  setLastSeenWhatsNewVersion: (version) => ipcRenderer.invoke('set-last-seen-whats-new-version', version),
   getShowbridgeChunkStagger: () => ipcRenderer.invoke('get-showbridge-chunk-stagger'),
   setShowbridgeChunkStagger: (ms) => ipcRenderer.invoke('set-showbridge-chunk-stagger', ms),
   getShowbridgeLeadIn: () => ipcRenderer.invoke('get-showbridge-lead-in'),

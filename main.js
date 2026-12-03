@@ -571,6 +571,15 @@ ipcMain.handle('get-all-settings', (event) => {
   return store.store;
 });
 
+ipcMain.handle('get-last-seen-whats-new-version', () => {
+  return store.get('lastSeenWhatsNewVersion') || '';
+});
+
+ipcMain.handle('set-last-seen-whats-new-version', (event, version) => {
+  store.set('lastSeenWhatsNewVersion', version || '');
+  return true;
+});
+
 ipcMain.handle('set-render-settings', (event, renderSettings) => {
   store.set('renderSettings', renderSettings);
 });
@@ -2084,6 +2093,7 @@ function buildApplicationMenu(mode) {
         { label: m('menu.request_a_feature', 'Request a Feature...'), click: () => act('request-feature') },
         { type: 'separator' },
         { label: m('menu.check_for_updates', 'Check for Updates...'), click: () => act('check-for-updates') },
+        { label: m('menu.whats_new', "What's New..."), click: () => act('whats-new') },
         { label: m('menu.open_logs_folder', 'Open Logs Folder'), click: () => act('open-logs-folder') },
         { label: m('menu.project_page_on_github', 'Project Page on GitHub'), click: () => act('open-project-page') },
       ],
