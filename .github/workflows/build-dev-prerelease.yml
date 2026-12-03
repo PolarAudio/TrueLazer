@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - dev
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -23,9 +24,17 @@ jobs:
         with:
           node-version: 22
           cache: 'npm'
+          cache-dependency-path: package-lock.json
+
+      - name: Get version
+        id: get_version
+        shell: bash
+        run: |
+          CURRENT_VERSION=$(node -p "require('./package.json').version")
+          echo "current_version=$CURRENT_VERSION" >> $GITHUB_OUTPUT
+          echo "Current version: $CURRENT_VERSION"
 
       - name: Install dependencies & build native addons
-        if: steps.check_version.outputs.version_changed == 'true'
         shell: pwsh
         run: |
           npm ci --ignore-scripts
@@ -34,15 +43,13 @@ jobs:
           npm run build-native
 
       - name: Build application
-        if: steps.check_version.outputs.version_changed == 'true'
         run: npm run build
 
       - name: Create GitHub Prerelease
-        if: steps.check_version.outputs.version_changed == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ steps.check_version.outputs.current_version }}
-          name: TrueLazer v${{ steps.check_version.outputs.current_version }}
+          tag_name: v${{ steps.get_version.outputs.current_version }}
+          name: TrueLazer v${{ steps.get_version.outputs.current_version }}
           draft: false
           prerelease: true
           files: |
