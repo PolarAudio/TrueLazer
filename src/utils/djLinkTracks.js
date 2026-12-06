@@ -373,7 +373,82 @@ export function resolveDeckProgress(link, deck, prev, nowMs) {
         + clamp((state.reportedAtMs - state.smoothAt) / 1000, 0, PLAYHEAD_MAX_LEAD_SEC) * rate;
       const residual = state.reportedSec - playAtReport;
       if (residual > PLAYHEAD_REALIGN_FWD_SEC || residual < -PLAYHEAD_REALIGN_BACK_SEC) {
-        next = reportedSec;
+        if (out.playing) {
+          next = reportedSec;
+          state.pauseOscillating = false;
+          state.pauseRealignCandidateSec = null;
+          state.pauseRealignCandidateAt = null;
+          state.pauseLastRealignDir = 0;
+          state.pauseStableSec = null;
+        } else {
+          // Paused/stopped: some sources (notably Denon StageLinq) can emit
+          // alternating sample positions for a few packets before settling.
+          // Snapping to each report makes the linked clip jump back and forth.
+          // Detect oscillation and hold until the reported position settles.
+          const dir = residual > 0 ? 1 : -1;
+          const prevDir = state.pauseLastRealignDir || 0;
+          const oscillating = prevDir !== 0 && dir !== prevDir;
+          if (oscillating) state.pauseOscillating = true;
+          if (state.pauseOscillating) {
+            const candidate = state.pauseRealignCandidateSec;
+            const stable = Number.isFinite(candidate) && Math.abs(reportedSec - candidate) < 0.05;
+            const waited = Number.isFinite(state.pauseRealignCandidateAt) ? (nowMs - state.pauseRealignCandidateAt) : 0;
+            if (stable || waited >= 350) {
+              next = reportedSec;
+              state.pauseOscillating = false;
+              state.pauseRealignCandidateSec = null;
+              state.pauseRealignCandidateAt = null;
+              state.pauseLastRealignDir = dir;
+              state.pauseStableSec = reportedSec;
+            } else {
+              if (!Number.isFinite(candidate) || Math.abs(reportedSec - candidate) >= 0.05) {
+                state.pauseRealignCandidateSec = reportedSec;
+                state.pauseRealignCandidateAt = nowMs;
+              }
+              // Revert/hold at last stable position while stop-jitter settles.
+              next = Number.isFinite(state.pauseStableSec) ? state.pauseStableSec : state.smoothSec;
+            }
+          } else {
+            // Paused move (seek/jog/stop jitter). Accept big seeks immediately; for
+            // smaller moves wait for confirmation so Denon stop-jitter doesn't cause
+            // a one-frame jump before oscillation is detected.
+            const isSeek = Math.abs(residual) >= REANCHOR_SEC;
+            const candidate = state.pauseRealignCandidateSec;
+            const stable = Number.isFinite(candidate) && Math.abs(reportedSec - candidate) < 0.05;
+            const consistent = Number.isFinite(candidate) && prevDir !== 0 && dir === prevDir && Math.abs(reportedSec - candidate) >= 0.01;
+            const waited = Number.isFinite(state.pauseRealignCandidateAt) ? (nowMs - state.pauseRealignCandidateAt) : 0;
+            if (isSeek || stable || consistent || waited >= 300) {
+              if (!Number.isFinite(state.pauseStableSec)) state.pauseStableSec = state.smoothSec;
+              next = reportedSec;
+              state.pauseLastRealignDir = dir;
+              state.pauseRealignCandidateSec = null;
+              state.pauseRealignCandidateAt = null;
+            } else {
+              if (!Number.isFinite(state.pauseStableSec)) state.pauseStableSec = state.smoothSec;
+              if (!Number.isFinite(candidate) || Math.abs(reportedSec - candidate) >= 0.05) {
+                state.pauseRealignCandidateSec = reportedSec;
+                state.pauseRealignCandidateAt = nowMs;
+              }
+              // Hold last stable position until the paused move is confirmed.
+              next = Number.isFinite(state.pauseStableSec) ? state.pauseStableSec : state.smoothSec;
+            }
+          }
+        }
+      } else {
+        // Within deadband: position is settled.
+        if (!out.playing) {
+          state.pauseStableSec = state.smoothSec;
+          state.pauseOscillating = false;
+          state.pauseRealignCandidateSec = null;
+          state.pauseRealignCandidateAt = null;
+          // keep lastRealignDir as-is so we can detect a future oscillation
+        } else {
+          state.pauseOscillating = false;
+          state.pauseRealignCandidateSec = null;
+          state.pauseRealignCandidateAt = null;
+          state.pauseLastRealignDir = 0;
+          state.pauseStableSec = null;
+        }
       }
     }
     positionSec = next;
@@ -384,6 +459,11 @@ export function resolveDeckProgress(link, deck, prev, nowMs) {
     state.smoothSec = reportedSec;
     state.smoothAt = nowMs;
     positionSec = reportedSec;
+    state.pauseOscillating = false;
+    state.pauseRealignCandidateSec = null;
+    state.pauseRealignCandidateAt = null;
+    state.pauseLastRealignDir = 0;
+    state.pauseStableSec = null;
   }
   out.positionSec = positionSec;
 

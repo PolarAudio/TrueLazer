@@ -6604,31 +6604,6 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
             }
         }
 
-        // Transport quantize: delay clip activation to the next beat/bar boundary.
-        // Per-clip setting from Clip Playback; derived from BPM/Link source.
-        if (!opts.fromDjLink && !opts.fromQuantized && isPress) {
-            const q = clip?.playbackSettings?.launchQuantize || 'off';
-            const delayMs = getLaunchQuantizeDelayMs(q);
-            if (q && q !== 'off' && delayMs > 1) {
-                clearPendingQuantizedActivation(layerIndex);
-                const timeoutId = setTimeout(() => {
-                    pendingQuantizedActivationsRef.current.delete(layerIndex);
-                    setPendingQuantizedByLayer(prev => {
-                        if (!prev[layerIndex]) return prev;
-                        const n = { ...prev };
-                        delete n[layerIndex];
-                        return n;
-                    });
-                    const fn = handleActivateClickRef.current;
-                    if (fn) fn(layerIndex, colIndex, true, { ...opts, fromQuantized: true });
-                }, delayMs);
-                pendingQuantizedActivationsRef.current.set(layerIndex, { timeoutId, colIndex, pageIdx });
-                setPendingQuantizedByLayer(prev => ({ ...prev, [layerIndex]: { colIndex, pageIdx } }));
-                return;
-            }
-        }
-        clearPendingQuantizedActivation(layerIndex);
-
         // New activation for this layer: reset the delay/chase frame history for this
         // clip's effects (and the layer effects that ride along). Without this, a
         // freshly re-activated clip instantly lights every channel from stale echoes
@@ -8851,7 +8826,6 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                                                                 cycleEnabled={thumbCycleEnabled}
                                                                 onActivateClick={handleActivateClick}
                                                                 isActive={isActive}
-                                                                isPendingLaunch={pendingQuantizedByLayer[layerIndex]?.pageIdx === pageIdx && pendingQuantizedByLayer[layerIndex]?.colIndex === colIndex}
                                                                 onUnsupportedFile={showNotification}
                                                                 onDropEffect={handleDropEffectOnClip}
                                                                 onDropGenerator={handleDropGenerator}

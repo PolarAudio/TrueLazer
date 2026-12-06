@@ -1,4 +1,4 @@
-import React from 'react';
+﻿import React from 'react';
 import { useTranslation } from '../i18n';
 
 const AnimationControls = ({ animSettings, onChange }) => {
@@ -9,56 +9,14 @@ const AnimationControls = ({ animSettings, onChange }) => {
         syncMode = null,
         duration = 1,
         beats = 8,
-        speedMultiplier = 1
+        speedMultiplier = 1,
+        quantize = 'off'
     } = animSettings || {};
 
     const update = (key, val) => onChange({ ...animSettings, [key]: val });
 
     const handleDragStart = (e, type, paramName, label) => {
-        // This targets the specific effect/clip being edited.
-        // Quick Assign needs to know which clip this comes from.
-        // But AnimationControls is generic. 
-        // We need to pass context (layerIndex, colIndex, effectIndex) to AnimationControls if we want to link it.
-        // Assuming AnimationControls is used in context where `e.dataTransfer` can be populated by parent or we need to pass context.
-        // BUT, for now, let's assume we can't easily link it without context.
-        // The user said "all buttons... from layer controls, all the buttons from the speed sync settings".
-        // EffectParameter (parent) knows the context.
-        // If we add `draggable` here, we need to populate data.
-        // Let's pass `onDragStart` prop from parent `EffectParameter`?
-        // Or better: `EffectParameter` wraps `AnimationControls`.
-        // `EffectParameter` handles drag for its label.
-        // `AnimationControls` buttons are specific values of `syncMode` or `direction`.
-        // These are not "toggle buttons" in the sense of On/Off. They are "Radio" buttons.
-        // Quick Assign Toggle Buttons are for boolean values.
-        // Direction/Style/SyncMode are Enums.
-        // Can we assign a button to "Set Direction to Backward"?
-        // If so, it's a trigger.
-        // Or a toggle "Toggle Direction Backward"?
-        // Quick Assign Button is `toggle` (bool).
-        // If we drop "Backward" button on a Quick Button, does it mean "Pressing this sets direction to Backward"?
-        // The current Quick Assign implementation supports `toggle` (bool).
-        // It does NOT support setting a specific enum value.
-        // So for now, we can only support dragging if the parameter is a boolean.
-        // None of these are booleans (except maybe implicitly `syncMode === 'fps'`).
-        // If the user wants to toggle `syncMode` via Quick Assign, we need to support that.
-        // But the `paramName` would be `syncMode` and value would be the enum.
-        // Quick Button toggles boolean.
-        // So we can't easily support this without updating Quick Assign logic to support Enum setting.
-        // The user said "more toggle buttons... basically all buttons".
-        // I will make them draggable, but Quick Assign might reject them if they are not bools.
-        // However, `syncMode` buttons act like toggles (click to set/unset).
-        // If I drag "FPS", it implies "Toggle FPS mode".
-        // I will implement `handleDragStart` to send a special type or just `toggle` if possible?
-        // No, let's leave AnimationControls alone for now as they are Enums, unless I change QuickAssign to support "Set Value".
-        // The request said "toggle buttons". 
-        // Maybe I should skip AnimationControls for now or only do if I can verify it works.
-        // Given the complexity of Enum mapping to Toggle button, I will skip dragging for AnimationControls to avoid breaking things, 
-        // as Quick Assign expects `value` (bool).
-        // Wait, `syncMode` buttons toggle `null` <-> `mode`.
-        // So `syncMode === 'fps'` is effectively a boolean property "Is FPS Mode Active?".
-        // I could expose a virtual parameter `isFpsMode`.
-        // But that requires deeper changes.
-        // I will stick to LayerControls updates for now.
+        // (kept as-is; enum/quick-assign not wired here)
     };
 
     const adjustValue = (key, delta, isMultiply = false) => {
@@ -188,6 +146,22 @@ const AnimationControls = ({ animSettings, onChange }) => {
                             <button className="tiny-btn" onClick={() => adjustValue('beats', 0.5, true)}>/2</button>
                             <button className="tiny-btn" onClick={() => adjustValue('beats', 2, true)}>*2</button>
                         </div>
+                    </div>
+                    <div className="control-group" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '10px', marginTop: '4px' }}>
+                        <label style={{color: '#aaa', marginRight: '5px'}}>{t('animation.quantize') || 'Quantize'}</label>
+                        <select
+                            value={quantize}
+                            onChange={(e) => update('quantize', e.target.value)}
+                            style={{ fontSize: '10px', background: '#333', border: '1px solid #555', color: 'white', flex: 1 }}
+                        >
+                            <option value="off">{t('animation.quantizeOff') || 'Off'}</option>
+                            <option value="1/4">1/4 Beat</option>
+                            <option value="1/2">1/2 Beat</option>
+                            <option value="1">1 Beat</option>
+                            <option value="bar">1 Bar</option>
+                            <option value="2bar">2 Bars</option>
+                            <option value="4bar">4 Bars</option>
+                        </select>
                     </div>
                 </div>
             )}

@@ -150,6 +150,18 @@ export function resolveParam(key, baseValue, animSettings, context, minVal, maxV
         return baseValue;
     }
 
+    // Quantize param transport position (BPM-synced): snap progress to beat/bar grid.
+    if (settings.syncMode === 'bpm' && settings.quantize && settings.quantize !== 'off') {
+        const qBeats = ({ '1/4': 0.25, '1/2': 0.5, '1': 1, 'bar': 4, '2bar': 8, '4bar': 16 })[settings.quantize];
+        const paramBeats = Math.max(0.1, settings.beats || 4);
+        if (qBeats && Number.isFinite(qBeats)) {
+            const stepCycles = qBeats / paramBeats;
+            if (stepCycles > 0.000001) {
+                rawProgress = Math.floor(rawProgress / stepCycles) * stepCycles;
+            }
+        }
+    }
+
     return calculateAnimPhase(rawProgress, settings, baseValue, range);
 }
 

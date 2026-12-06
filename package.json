@@ -1,6 +1,6 @@
 {
   "name": "TrueLazer",
-  "version": "0.3.4-experimental",
+  "version": "0.3.4",
   "description": "development build",
   "main": "main.js",
   "scripts": {
