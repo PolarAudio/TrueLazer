@@ -1,5 +1,6 @@
 import { effectDefinitions } from './effectDefinitions';
 import { reduceFramePoints } from './pointReducer';
+import { evaluateEnvelope, isEnvelopeEnabled, mapEnvelopeToRange, shouldUseQuantize } from './envelopeCurve';
 
 // Hard safety cap for the per-frame effect pipeline. Effects that multiply
 // points (mirror additive, delay/chase in frame mode) compound multiplicatively,
@@ -70,6 +71,22 @@ export function calculateAnimPhase(rawProgress, settings, baseValue, range) {
     } else {
         animPhase = progress % 1.0;
         if (direction === 'backward') animPhase = 1.0 - animPhase;
+    }
+
+    // Envelope Curve: applied after selected sync + speed + playstyle, before range mapping.
+    // No overshoot; normalized curve output is clamped 0..1; output is clamped to range.
+    if (isEnvelopeEnabled(settings)) {
+        let envPhase = animPhase;
+        if (style !== 'once' && style !== 'bounce') {
+            envPhase = ((envPhase % 1.0) + 1.0) % 1.0;
+        } else {
+            envPhase = Math.max(0, Math.min(1, envPhase));
+        }
+        const envValue = evaluateEnvelope(settings.envelope, envPhase);
+        if (range && Array.isArray(range) && range.length === 2) {
+            return mapEnvelopeToRange(envValue, range, baseValue);
+        }
+        return baseValue;
     }
 
     if (range && Array.isArray(range) && range.length === 2) {
@@ -146,12 +163,18 @@ export function resolveParam(key, baseValue, animSettings, context, minVal, maxV
         }
     } else if (settings.syncMode === 'fft') {
         const level = fftLevels[settings.fftRange || 'low'] || 0;
-        if (range) return range[0] + (range[1] - range[0]) * level;
-        return baseValue;
+        if (isEnvelopeEnabled(settings)) {
+            // Envelope applies after FFT speed source instead of returning early.
+            rawProgress = level;
+        } else {
+            if (range) return range[0] + (range[1] - range[0]) * level;
+            return baseValue;
+        }
     }
 
     // Quantize param transport position (BPM-synced): snap progress to beat/bar grid.
-    if (settings.syncMode === 'bpm' && settings.quantize && settings.quantize !== 'off') {
+    // Envelope Curve is OR Quantize, not both: envelope snapping overrides quantize.
+    if (shouldUseQuantize(settings) && settings.syncMode === 'bpm' && settings.quantize && settings.quantize !== 'off') {
         const qBeats = ({ '1/4': 0.25, '1/2': 0.5, '1': 1, 'bar': 4, '2bar': 8, '4bar': 16 })[settings.quantize];
         const paramBeats = Math.max(0.1, settings.beats || 4);
         if (qBeats && Number.isFinite(qBeats)) {

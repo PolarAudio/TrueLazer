@@ -43,6 +43,11 @@ const GeneratorParameter = ({ control, value, onChange, syncSettings, onSetParam
         : { syncMode: syncSettings[paramKey] };
 
     const currentRange = animSettings?.range || [control.min, control.max];
+    const openParamOptions = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setExpanded(true);
+    };
     const handleRangeChange = (newRange) => {
         onSetParamSync(paramKey, { ...animSettings, range: newRange });
     };
@@ -104,6 +109,7 @@ const GeneratorParameter = ({ control, value, onChange, syncSettings, onSetParam
                                 clipDuration={clipDuration}
                                 bpm={bpm}
                                 getFftLevels={getFftLevels}
+                                onContextMenu={openParamOptions}
                             />
                         )
                     ) : control.type === 'number' ? (

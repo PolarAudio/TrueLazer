@@ -277,6 +277,7 @@ export const TRANSLATIONS = {
         'animation.beats': 'Beats',
         'animation.quantize': 'Quantize',
         'animation.quantizeOff': 'Off',
+        'animation.envelope': 'Envelope',
         'animation.speed': 'Speed',
         'animation.low': 'Low',
         'animation.mid': 'Mid',

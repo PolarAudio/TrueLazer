@@ -45,6 +45,12 @@ const EffectParameter = ({ control, value, onChange, animSettings, onAnimChange,
         onAnimChange({ ...animSettings, range: newRange });
     };
 
+    const openParamOptions = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setExpanded(true);
+    };
+
     // Wrap onAnimChange for AnimationControls to ensure range is present
     const handleAnimControlChange = (newSettings) => {
         onAnimChange({
@@ -126,6 +132,7 @@ const EffectParameter = ({ control, value, onChange, animSettings, onAnimChange,
                                     clipDuration={clipDuration}
                                     bpm={bpm}
                                     getFftLevels={getFftLevels}
+                                    onContextMenu={openParamOptions}
                                 />
                             </Mappable>
                         )
@@ -517,10 +524,19 @@ const EffectEditor = ({ effect, assignedDacs = [], dacSettings = {}, onParamChan
             type="effect" 
             subType={effect.id} 
             currentParams={effect.params}
+            currentSyncSettings={Object.fromEntries(Object.entries(syncSettings || {}).filter(([key]) => key.startsWith((effect.instanceId || effect.id) + '.')))}
+            syncSettingsPrefix={effect.instanceId || effect.id}
             onRegisterPreset={onRegisterPreset}
             onApplyPreset={(params) => {
                 Object.entries(params).forEach(([key, val]) => {
                     onParamChange(key, val);
+                });
+            }}
+            onApplySyncSettings={(saved) => {
+                const prefix = effect.instanceId || effect.id;
+                Object.entries(saved || {}).forEach(([key, val]) => {
+                    const paramKey = key.includes('.') ? key.slice(key.indexOf('.') + 1) : key;
+                    onSetParamSync(prefix + '.' + paramKey, val);
                 });
             }}
         />

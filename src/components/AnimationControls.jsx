@@ -1,5 +1,7 @@
 ﻿import React from 'react';
 import { useTranslation } from '../i18n';
+import ParameterEnvelopeEditor from './ParameterEnvelopeEditor';
+import { DEFAULT_ENVELOPE_SNAP } from '../utils/envelopeCurve';
 
 const AnimationControls = ({ animSettings, onChange }) => {
   const { t } = useTranslation();
@@ -10,10 +12,20 @@ const AnimationControls = ({ animSettings, onChange }) => {
         duration = 1,
         beats = 8,
         speedMultiplier = 1,
-        quantize = 'off'
+        quantize = 'off',
+        envelope = null
     } = animSettings || {};
 
     const update = (key, val) => onChange({ ...animSettings, [key]: val });
+
+    const envelopeEnabled = !!(envelope && envelope.enabled);
+    const updateEnvelope = (patch) => {
+        const base = envelope || { enabled: true, snap: DEFAULT_ENVELOPE_SNAP, keyframes: [] };
+        const nextEnvelope = { ...base, ...patch };
+        const next = { ...animSettings, envelope: nextEnvelope };
+        if (nextEnvelope.enabled) next.quantize = 'off';
+        onChange(next);
+    };
 
     const handleDragStart = (e, type, paramName, label) => {
         // (kept as-is; enum/quick-assign not wired here)
@@ -150,7 +162,8 @@ const AnimationControls = ({ animSettings, onChange }) => {
                     <div className="control-group" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '10px', marginTop: '4px' }}>
                         <label style={{color: '#aaa', marginRight: '5px'}}>{t('animation.quantize') || 'Quantize'}</label>
                         <select
-                            value={quantize}
+                            value={envelopeEnabled ? 'off' : quantize}
+                            disabled={envelopeEnabled}
                             onChange={(e) => update('quantize', e.target.value)}
                             style={{ fontSize: '10px', background: '#333', border: '1px solid #555', color: 'white', flex: 1 }}
                         >
@@ -166,6 +179,25 @@ const AnimationControls = ({ animSettings, onChange }) => {
                 </div>
             )}
             
+            {syncMode && (
+            <div className="anim-sub-settings" style={{ marginTop: '5px', padding: '2px', background: 'rgba(0,0,0,0.2)' }}>
+                <div className="control-group" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '10px', marginTop: '4px' }}>
+                    <label style={{color: '#aaa', marginRight: '5px'}}>{t('animation.envelope') || 'Envelope'}</label>
+                    <select
+                        value={envelopeEnabled ? 'envelope' : 'off'}
+                        onChange={(e) => { const enabled = e.target.value === 'envelope'; updateEnvelope({ enabled }); }}
+                        style={{ fontSize: '10px', background: '#333', border: '1px solid #555', color: 'white', flex: 1 }}
+                    >
+                        <option value="off">Off</option>
+                        <option value="envelope">Envelope</option>
+                    </select>
+                </div>
+                {envelopeEnabled && (
+                    <ParameterEnvelopeEditor envelope={envelope || { enabled: true, snap: DEFAULT_ENVELOPE_SNAP, keyframes: [] }} onChange={(env) => updateEnvelope(env)} />
+                )}
+            </div>
+            )}
+
             {(syncMode === 'timeline' || syncMode === 'bpm' || syncMode === 'fps') && (
                  <div className="anim-sub-settings" style={{ marginTop: '5px', padding: '2px', background: 'rgba(0,0,0,0.2)' }}>
                     <div className="control-group" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '10px' }}>

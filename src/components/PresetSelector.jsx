@@ -12,7 +12,7 @@ import { useTranslation } from '../i18n';
  * @param {function(string, string, Object)} props.onRegisterPreset - Callback to register the preset in the project state.
  * @return {React.ReactElement} The PresetSelector component.
  */
-const PresetSelector = ({ type, subType, currentParams, onApplyPreset, onRegisterPreset }) => {
+const PresetSelector = ({ type, subType, currentParams, currentSyncSettings = {}, syncSettingsPrefix = '', onApplyPreset, onApplySyncSettings, onRegisterPreset }) => {
     const [presets, setPresets] = useState([]);
     const [selectedPresetName, setSelectedPresetName] = useState('');
     const [isNaming, setIsNaming] = useState(false);
@@ -40,6 +40,7 @@ const PresetSelector = ({ type, subType, currentParams, onApplyPreset, onRegiste
         const preset = {
             name: tempName.trim(),
             params: currentParams,
+            syncSettings: currentSyncSettings,
         };
 
         if (window.electronAPI && window.electronAPI.savePreset) {
@@ -73,7 +74,8 @@ const PresetSelector = ({ type, subType, currentParams, onApplyPreset, onRegiste
         if (name) {
             const preset = presets.find(p => p.name === name);
             if (preset && onApplyPreset) {
-                onApplyPreset(preset.params);
+                onApplyPreset(preset.params, preset);
+                if (preset.syncSettings && onApplySyncSettings) onApplySyncSettings(preset.syncSettings, syncSettingsPrefix);
                 if (onRegisterPreset) onRegisterPreset(type, subType, preset);
             }
         }
