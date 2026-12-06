@@ -276,6 +276,19 @@ const schema = {
       bpmSource: 'stagelinq',
     }
   },
+  abletonlinkSettings: {
+    type: 'object',
+    properties: {
+      enabled: { type: 'boolean', default: false },
+      quantum: { type: 'number', default: 4 },
+      startStopSync: { type: 'boolean', default: true },
+    },
+    default: {
+      enabled: false,
+      quantum: 4,
+      startStopSync: true,
+    }
+  },
   // DJ-Link Clip Transport — the master arm for deck-driven clip playback.
   // `blockedDecks` holds deckKeys the operator has individually disarmed, so a
   // link can be muted for one player without unlinking the clips.
@@ -331,6 +344,7 @@ let shortcutsState = store.get('shortcutsState');
 
 let prolinkSettings = store.get('prolinkSettings') || { enabled: false, deviceId: '', selectedDevice: '', bpmSource: 'prolink' };
 let stagelinqSettings = store.get('stagelinqSettings') || { enabled: false, deviceId: '', selectedDevice: '', bpmSource: 'stagelinq' };
+let abletonlinkSettings = store.get('abletonlinkSettings') || { enabled: false, quantum: 4, startStopSync: true };
 let djLinkTransportSettings = store.get('djLinkTransportSettings') || { enabled: false, blockedDecks: [] };
 
 // Global variables for ArtNet and OSC
@@ -555,6 +569,15 @@ ipcMain.on('close-osc', () => {
 // IPC handlers for settings
 ipcMain.handle('get-all-settings', (event) => {
   return store.store;
+});
+
+ipcMain.handle('get-last-seen-whats-new-version', () => {
+  return store.get('lastSeenWhatsNewVersion') || '';
+});
+
+ipcMain.handle('set-last-seen-whats-new-version', (event, version) => {
+  store.set('lastSeenWhatsNewVersion', version || '');
+  return true;
 });
 
 ipcMain.handle('set-render-settings', (event, renderSettings) => {
@@ -2070,6 +2093,7 @@ function buildApplicationMenu(mode) {
         { label: m('menu.request_a_feature', 'Request a Feature...'), click: () => act('request-feature') },
         { type: 'separator' },
         { label: m('menu.check_for_updates', 'Check for Updates...'), click: () => act('check-for-updates') },
+        { label: m('menu.whats_new', "What's New..."), click: () => act('whats-new') },
         { label: m('menu.open_logs_folder', 'Open Logs Folder'), click: () => act('open-logs-folder') },
         { label: m('menu.project_page_on_github', 'Project Page on GitHub'), click: () => act('open-project-page') },
       ],
@@ -2869,6 +2893,123 @@ function createWindow() {
       try { tcnetTimeSocket.close(); } catch (_) { }
       tcnetTimeSocket = null;
     }
+  });
+
+  // ABLETON LINK — peer-to-peer tempo/beat sync. Uses @ktamas77/abletonlink
+  // native addon. Broadcasts status on `abletonlink-status` for the renderer's
+  // BPM source feeder and future transport quantize.
+  let abletonLinkInstance = null;
+  let abletonLinkStarted = false;
+  let abletonLinkPoll = null;
+  let abletonLinkLastStatus = null;
+
+  const getAbletonLinkStatus = () => {
+    const quantum = Math.max(1, Number(abletonlinkSettings?.quantum) || 4);
+    if (!abletonLinkInstance || !abletonLinkStarted) {
+      return { enabled: false, bpm: 120, peers: 0, playing: false, beat: 0, phase: 0, quantum };
+    }
+    try {
+      return {
+        enabled: !!abletonLinkInstance.isEnabled(),
+        bpm: Number(abletonLinkInstance.getTempo()) || 120,
+        peers: Number(abletonLinkInstance.getNumPeers()) || 0,
+        playing: !!abletonLinkInstance.isPlaying(),
+        beat: Number(abletonLinkInstance.getBeat()) || 0,
+        phase: Number(abletonLinkInstance.getPhase(quantum)) || 0,
+        quantum,
+      };
+    } catch (e) {
+      return { enabled: false, bpm: 120, peers: 0, playing: false, beat: 0, phase: 0, quantum, error: e.message };
+    }
+  };
+
+  const broadcastAbletonLinkStatus = (force = false) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const status = getAbletonLinkStatus();
+    const key = `${status.enabled}|${status.bpm.toFixed(3)}|${status.peers}|${status.playing}|${status.beat.toFixed(2)}|${status.phase.toFixed(2)}|${status.quantum}`;
+    if (!force && key === abletonLinkLastStatus) return;
+    abletonLinkLastStatus = key;
+    mainWindow.webContents.send('abletonlink-status', status);
+  };
+
+  const stopAbletonLinkListener = () => {
+    if (abletonLinkPoll) { clearInterval(abletonLinkPoll); abletonLinkPoll = null; }
+    if (abletonLinkInstance) {
+      try { abletonLinkInstance.enable(false); } catch (_) { }
+    }
+    abletonLinkStarted = false;
+    abletonLinkLastStatus = null;
+    broadcastAbletonLinkStatus(true);
+  };
+
+  const startAbletonLinkListener = () => {
+    if (abletonLinkStarted) {
+      broadcastAbletonLinkStatus(true);
+      return { success: true };
+    }
+    try {
+      const mod = require('@ktamas77/abletonlink');
+      const AbletonLink = mod?.AbletonLink || mod?.default || mod;
+      if (!abletonLinkInstance) {
+        abletonLinkInstance = new AbletonLink(Number(store.get('bpm')) || 120);
+      }
+      abletonLinkInstance.enable(true);
+      if (typeof abletonLinkInstance.enableStartStopSync === 'function') {
+        abletonLinkInstance.enableStartStopSync(abletonlinkSettings?.startStopSync !== false);
+      }
+      if (typeof abletonLinkInstance.setNumPeersCallback === 'function') {
+        abletonLinkInstance.setNumPeersCallback(() => broadcastAbletonLinkStatus(true));
+      }
+      if (typeof abletonLinkInstance.setTempoCallback === 'function') {
+        abletonLinkInstance.setTempoCallback(() => broadcastAbletonLinkStatus(true));
+      }
+      if (typeof abletonLinkInstance.setStartStopCallback === 'function') {
+        abletonLinkInstance.setStartStopCallback(() => broadcastAbletonLinkStatus(true));
+      }
+      abletonLinkStarted = true;
+      if (abletonLinkPoll) clearInterval(abletonLinkPoll);
+      abletonLinkPoll = setInterval(() => broadcastAbletonLinkStatus(false), 100);
+      broadcastAbletonLinkStatus(true);
+      console.log('Ableton Link: enabled');
+      return { success: true };
+    } catch (e) {
+      console.warn('Ableton Link: unavailable:', e.message);
+      abletonLinkStarted = false;
+      return { success: false, error: e.message };
+    }
+  };
+
+  ipcMain.handle('start-abletonlink-listener', () => startAbletonLinkListener());
+  ipcMain.on('stop-abletonlink-listener', () => stopAbletonLinkListener());
+  ipcMain.handle('get-abletonlink-status', () => getAbletonLinkStatus());
+  ipcMain.handle('get-abletonlink-settings', () => ({ ...abletonlinkSettings }));
+  ipcMain.handle('set-abletonlink-settings', (_event, next) => {
+    abletonlinkSettings = { ...abletonlinkSettings, ...(next || {}) };
+    store.set('abletonlinkSettings', abletonlinkSettings);
+    if (abletonLinkInstance && typeof abletonLinkInstance.enableStartStopSync === 'function') {
+      try { abletonLinkInstance.enableStartStopSync(abletonlinkSettings?.startStopSync !== false); } catch (_) { }
+    }
+    broadcastAbletonLinkStatus(true);
+    return { success: true, settings: abletonlinkSettings };
+  });
+  ipcMain.handle('set-abletonlink-tempo', (_event, bpm) => {
+    if (abletonLinkInstance && typeof abletonLinkInstance.setTempo === 'function') {
+      const v = Math.max(20, Math.min(999, Number(bpm) || 120));
+      try { abletonLinkInstance.setTempo(v); } catch (_) { }
+      broadcastAbletonLinkStatus(true);
+    }
+    return { success: true };
+  });
+  ipcMain.handle('reset-abletonlink', () => {
+    try {
+      stopAbletonLinkListener();
+      abletonLinkInstance = null;
+      abletonLinkStarted = false;
+      if (abletonlinkSettings?.enabled) {
+        startAbletonLinkListener();
+      }
+    } catch (_) { }
+    return { success: true };
   });
 
   // PRO DJ LINK — prolink-connect CDJ deviceState listener. This bypasses

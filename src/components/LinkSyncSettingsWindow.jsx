@@ -38,6 +38,8 @@ const LinkSyncSettingsWindow = ({
   const [prolinkStatus, setProlinkStatus] = React.useState({ started: false, activeDeviceId: '', deviceCount: 0, networkConnected: false });
   const [stagelinqSettings, setStagelinqSettings] = React.useState({ enabled: false, deviceId: '', selectedDevice: '', bpmSource: 'stagelinq' });
   const [stagelinqStatus, setStagelinqStatus] = React.useState({ started: false, activeDeckId: '', deckCount: 0, networkConnected: false });
+  const [abletonlinkSettings, setAbletonlinkSettings] = React.useState({ enabled: false, quantum: 4, startStopSync: true });
+  const [abletonlinkStatus, setAbletonlinkStatus] = React.useState({ enabled: false, bpm: 120, peers: 0, playing: false, beat: 0, phase: 0, quantum: 4 });
 
   React.useEffect(() => {
     if (window.electronAPI && window.electronAPI.getProlinkSettings) {
@@ -52,6 +54,12 @@ const LinkSyncSettingsWindow = ({
     if (window.electronAPI && window.electronAPI.getStagelinqStatus) {
       window.electronAPI.getStagelinqStatus().then(setStagelinqStatus).catch(() => {});
     }
+    if (window.electronAPI && window.electronAPI.getAbletonLinkSettings) {
+      window.electronAPI.getAbletonLinkSettings().then(setAbletonlinkSettings).catch(() => {});
+    }
+    if (window.electronAPI && window.electronAPI.getAbletonLinkStatus) {
+      window.electronAPI.getAbletonLinkStatus().then(setAbletonlinkStatus).catch(() => {});
+    }
     let offProlink = null;
     if (window.electronAPI && window.electronAPI.onProlinkManagerStatus) {
       offProlink = window.electronAPI.onProlinkManagerStatus((st) => {
@@ -64,7 +72,13 @@ const LinkSyncSettingsWindow = ({
         if (st) setStagelinqStatus(st);
       });
     }
-    return () => { if (offProlink) offProlink(); if (offStagelinq) offStagelinq(); };
+    let offAbletonLink = null;
+    if (window.electronAPI && window.electronAPI.onAbletonLinkStatus) {
+      offAbletonLink = window.electronAPI.onAbletonLinkStatus((st) => {
+        if (st) setAbletonlinkStatus(st);
+      });
+    }
+    return () => { if (offProlink) offProlink(); if (offStagelinq) offStagelinq(); if (offAbletonLink) offAbletonLink(); };
   }, []);
 
   // Hidden AFTER the hooks — see the note above.
@@ -132,10 +146,37 @@ const LinkSyncSettingsWindow = ({
     }
   };
 
+  const handleAbletonLinkToggle = async () => {
+    const willStart = !abletonlinkStatus.enabled;
+    const next = { ...abletonlinkSettings, enabled: willStart };
+    setAbletonlinkSettings(next);
+    if (window.electronAPI && window.electronAPI.setAbletonLinkSettings) {
+      try { await window.electronAPI.setAbletonLinkSettings(next); } catch {}
+    }
+    if (willStart) {
+      if (window.electronAPI && window.electronAPI.startAbletonLinkListener) {
+        window.electronAPI.startAbletonLinkListener();
+      }
+    } else {
+      if (window.electronAPI && window.electronAPI.stopAbletonLinkListener) {
+        window.electronAPI.stopAbletonLinkListener();
+      }
+    }
+  };
+
+  const handleAbletonLinkSettingChange = async (patch) => {
+    const next = { ...abletonlinkSettings, ...patch };
+    setAbletonlinkSettings(next);
+    if (window.electronAPI && window.electronAPI.setAbletonLinkSettings) {
+      try { await window.electronAPI.setAbletonLinkSettings(next); } catch {}
+    }
+  };
+
   const protocols = [
     { value: 'none', label: t('linkSync.protoNone') },
     { value: 'prolink', label: 'ProDJ Link' },
     { value: 'stagelinq', label: 'StageLinq (Denon)' },
+    { value: 'abletonlink', label: 'Ableton Link' },
     { value: 'artnet', label: 'Art-Net' },
     { value: 'midi', label: t('linkSync.protoMidiClock') },
     { value: 'osc', label: 'OSC' },
@@ -256,6 +297,8 @@ const LinkSyncSettingsWindow = ({
                   >
                     <option value="prolink">{t('linkSync.bpmProlink')}</option>
                     <option value="tcnet">{t('linkSync.bpmTcnet')}</option>
+                    <option value="stagelinq">{t('ui.stagelinq_denon_deck_bpm')}</option>
+                    <option value="abletonlink">{t('linkSync.bpmAbletonLink')}</option>
                     <option value="tap">{t('linkSync.bpmTap')}</option>
                   </select>
                 </div>
@@ -308,12 +351,95 @@ const LinkSyncSettingsWindow = ({
                     }}
                   >
                     <option value="stagelinq">{t('ui.stagelinq_denon_deck_bpm')}</option>
+                    <option value="prolink">{t('linkSync.bpmProlink')}</option>
                     <option value="tcnet">{t('linkSync.bpmTcnet')}</option>
+                    <option value="abletonlink">{t('linkSync.bpmAbletonLink')}</option>
                     <option value="tap">{t('linkSync.bpmTap')}</option>
                   </select>
                 </div>
                 <p className="info-text" style={{ fontSize: '9px', color: '#666', marginTop: '4px' }}>
                   {t('linkSync.stagelinqHelp')}
+                </p>
+              </div>
+            )}
+
+            {settings.syncProtocol === 'abletonlink' && (
+              <div className="general-settings-section" style={{ marginTop: '12px' }}>
+                <h4 style={{ marginBottom: '10px', fontSize: '13px' }}>Ableton Link</h4>
+                <div className="param-editor" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+                  <label className="param-label" style={{ fontSize: '11px' }}>{t('linkSync.connection')}</label>
+                  <span style={{ fontSize: '11px', color: abletonlinkStatus.enabled ? '#6f6' : '#f66' }}>
+                    {abletonlinkStatus.enabled ? t('linkSync.connected') : t('linkSync.disconnected')}
+                    {abletonlinkStatus.enabled ? ` (${abletonlinkStatus.peers || 0} peer${(abletonlinkStatus.peers || 0) !== 1 ? 's' : ''})` : ''}
+                  </span>
+                </div>
+                <div className="param-editor" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+                  <label className="param-label" style={{ fontSize: '11px' }}>{t('linkSync.enabled')}</label>
+                  <button
+                    className="small-btn"
+                    style={{ padding: '4px 8px', fontSize: '11px', background: abletonlinkStatus.enabled ? '#2a7a2a' : '#555' }}
+                    onClick={() => handleAbletonLinkToggle()}
+                  >
+                    {abletonlinkStatus.enabled ? t('linkSync.stopListener') : t('linkSync.startListener')}
+                  </button>
+                </div>
+                <div className="param-editor" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+                  <label className="param-label" style={{ fontSize: '11px' }}>{t('linkSync.bpmBeat')}</label>
+                  <span style={{ fontSize: '11px', color: '#ccc' }}>
+                    {(Number(abletonlinkStatus.bpm) || 0).toFixed(2)} BPM · beat {(Number(abletonlinkStatus.beat) || 0).toFixed(2)} · phase {(Number(abletonlinkStatus.phase) || 0).toFixed(2)}
+                  </span>
+                </div>
+                <div className="param-editor" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+                  <label className="param-label" style={{ fontSize: '11px' }}>Reset</label>
+                  <button
+                    className="small-btn"
+                    style={{ padding: '4px 8px', fontSize: '11px' }}
+                    onClick={() => window.electronAPI?.resetAbletonLink?.()}
+                  >
+                    Reset Beat
+                  </button>
+                </div>
+                <div className="param-editor" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+                  <label className="param-label" style={{ fontSize: '11px' }}>{t('linkSync.quantum')}</label>
+                  <input
+                    className="param-input"
+                    type="number"
+                    min="1"
+                    max="16"
+                    step="1"
+                    value={abletonlinkSettings.quantum ?? 4}
+                    style={{ width: '80px', fontSize: '11px' }}
+                    onChange={(e) => handleAbletonLinkSettingChange({ quantum: Math.max(1, Math.min(16, parseInt(e.target.value, 10) || 4)) })}
+                  />
+                </div>
+                <div className="param-editor" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+                  <label className="param-label" style={{ fontSize: '11px' }}>{t('linkSync.startStopSync')}</label>
+                  <input
+                    type="checkbox"
+                    checked={abletonlinkSettings.startStopSync !== false}
+                    onChange={(e) => handleAbletonLinkSettingChange({ startStopSync: e.target.checked })}
+                  />
+                </div>
+                <div className="param-editor" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+                  <label className="param-label" style={{ fontSize: '11px' }}>{t('linkSync.deckBpmSource')}</label>
+                  <select
+                    className="param-select"
+                    value={bpmSource}
+                    style={{ width: '180px', fontSize: '11px' }}
+                    onChange={(e) => {
+                      onBpmSourceChange?.(e.target.value);
+                      handleAbletonLinkSettingChange({ bpmSource: e.target.value });
+                    }}
+                  >
+                    <option value="abletonlink">{t('linkSync.bpmAbletonLink')}</option>
+                    <option value="tcnet">{t('linkSync.bpmTcnet')}</option>
+                    <option value="prolink">{t('linkSync.bpmProlink')}</option>
+                    <option value="stagelinq">{t('ui.stagelinq_denon_deck_bpm')}</option>
+                    <option value="tap">{t('linkSync.bpmTap')}</option>
+                  </select>
+                </div>
+                <p className="info-text" style={{ fontSize: '9px', color: '#666', marginTop: '4px' }}>
+                  {t('linkSync.abletonlinkHelp')}
                 </p>
               </div>
             )}

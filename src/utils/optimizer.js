@@ -170,8 +170,9 @@ const pathDwell = (Number.isFinite(explicitPathDwell) && explicitPathDwell >= 0)
     } else {
         maxPoints = Math.max(10, Math.floor(numSetting(totalSettings, 'pointBudget') || 1000));
     }
-    // Enforce the minimum-point padding floor as a hard minimum budget.
-    maxPoints = Math.max(maxPoints, minPadding);
+    // minPadding is a soft floor for scanner stability, but the timing/budget
+    // cap wins — never inflate a frame beyond the point budget just to pad.
+    const effectiveMinPadding = Math.min(minPadding, maxPoints);
 
     if (numPoints > OPT_MAX_SOURCE_PASSTHROUGH) {
         const res = passthrough(points, isTyped, numPoints);
@@ -483,8 +484,8 @@ const pathDwell = (Number.isFinite(explicitPathDwell) && explicitPathDwell >= 0)
     // --- PHASE 4: Point padding to the minimum floor ---
     let finalArray;
     const currentCount = result.length / 8;
-    if (minPadding > 0 && currentCount < minPadding) {
-        const padded = new Float32Array(minPadding * 8);
+    if (effectiveMinPadding > 0 && currentCount < effectiveMinPadding) {
+        const padded = new Float32Array(effectiveMinPadding * 8);
         for (let i = 0; i < currentCount; i++) {
             const srcOff = i * 8;
             const dstOff = i * 8;
@@ -494,13 +495,13 @@ const pathDwell = (Number.isFinite(explicitPathDwell) && explicitPathDwell >= 0)
         const lx = result[lastOff] || 0;
         const ly = result[lastOff + 1] || 0;
         const lz = result[lastOff + 2] || 0;
-        for (let i = currentCount; i < minPadding; i++) {
+        for (let i = currentCount; i < effectiveMinPadding; i++) {
             const off = i * 8;
             padded[off] = lx; padded[off + 1] = ly; padded[off + 2] = lz;
             padded[off + 3] = 0; padded[off + 4] = 0; padded[off + 5] = 0;
             padded[off + 6] = 1; padded[off + 7] = 0;
         }
-        padded[(minPadding - 1) * 8 + 7] = 1;
+        padded[(effectiveMinPadding - 1) * 8 + 7] = 1;
         finalArray = padded;
     } else {
         finalArray = new Float32Array(result);

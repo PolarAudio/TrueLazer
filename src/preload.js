@@ -109,6 +109,8 @@ contextBridge.exposeInMainWorld(
   // Settings
   getAllSettings: () => ipcRenderer.invoke('get-all-settings'),
   setRenderSettings: (settings) => ipcRenderer.invoke('set-render-settings', settings),
+  getLastSeenWhatsNewVersion: () => ipcRenderer.invoke('get-last-seen-whats-new-version'),
+  setLastSeenWhatsNewVersion: (version) => ipcRenderer.invoke('set-last-seen-whats-new-version', version),
   getShowbridgeChunkStagger: () => ipcRenderer.invoke('get-showbridge-chunk-stagger'),
   setShowbridgeChunkStagger: (ms) => ipcRenderer.invoke('set-showbridge-chunk-stagger', ms),
   getShowbridgeLeadIn: () => ipcRenderer.invoke('get-showbridge-lead-in'),
@@ -273,6 +275,19 @@ contextBridge.exposeInMainWorld(
   getStagelinqSettings: () => ipcRenderer.invoke('get-stagelinq-settings'),
   setStagelinqSettings: (settings) => ipcRenderer.invoke('set-stagelinq-settings', settings),
   getStagelinqStatus: () => ipcRenderer.invoke('get-stagelinq-status'),
+  // ABLETON LINK — peer-to-peer tempo/beat sync
+  startAbletonLinkListener: () => ipcRenderer.invoke('start-abletonlink-listener'),
+  stopAbletonLinkListener: () => ipcRenderer.send('stop-abletonlink-listener'),
+  onAbletonLinkStatus: (callback) => {
+    const listener = (event, payload) => callback(payload);
+    ipcRenderer.on('abletonlink-status', listener);
+    return () => ipcRenderer.removeListener('abletonlink-status', listener);
+  },
+  getAbletonLinkSettings: () => ipcRenderer.invoke('get-abletonlink-settings'),
+  setAbletonLinkSettings: (settings) => ipcRenderer.invoke('set-abletonlink-settings', settings),
+  getAbletonLinkStatus: () => ipcRenderer.invoke('get-abletonlink-status'),
+  setAbletonLinkTempo: (bpm) => ipcRenderer.invoke('set-abletonlink-tempo', bpm),
+  resetAbletonLink: () => ipcRenderer.invoke('reset-abletonlink'),
   // DJ-Link display: cover art arrives on its own channel because
   // a data URL is far too big to re-send on every status packet.
   onDjLinkArtwork: (callback) => {

@@ -42,7 +42,8 @@ const BPMControls = ({ bpm, onBpmChange, onTap, bpmSource = 'tap', onBpmSourceCh
       if (bpmSource === 'tap') onBpmSourceChange('tcnet');
       else if (bpmSource === 'tcnet') onBpmSourceChange('prolink');
       else if (bpmSource === 'prolink') onBpmSourceChange('stagelinq');
-      else if (bpmSource === 'stagelinq') onBpmSourceChange('tap');
+      else if (bpmSource === 'stagelinq') onBpmSourceChange('abletonlink');
+      else if (bpmSource === 'abletonlink') onBpmSourceChange('tap');
     }
   };
 
@@ -50,17 +51,17 @@ const BPMControls = ({ bpm, onBpmChange, onTap, bpmSource = 'tap', onBpmSourceCh
   // On a sync source the deck drives the value, so those controls are removed
   // outright and the number stays as a read-only readout of the incoming BPM.
   const isTapMode = bpmSource === 'tap';
-  const sourceLabel = bpmSource === 'prolink' ? 'ProDJ Link' : bpmSource === 'stagelinq' ? 'StageLinq' : bpmSource === 'tcnet' ? 'TCNet' : null;
+  const sourceLabel = bpmSource === 'prolink' ? 'ProDJ Link' : bpmSource === 'stagelinq' ? 'StageLinq' : bpmSource === 'tcnet' ? 'TCNet' : bpmSource === 'abletonlink' ? 'Ableton Link' : null;
 
   return (
     <div className="bpm-controls">
       <div className="bpm-display">
         <button
-          className={`bpm-source-toggle ${bpmSource === 'tcnet' ? 'active' : ''}`}
+          className={`bpm-source-toggle ${bpmSource !== 'tap' ? 'active' : ''}`}
           onClick={handleBpmSourceChange}
           title={t('ui.switch_bpm_source_manual_taptempo_vs_tcnet_beat_grid_vs_prod')}
         >
-          {bpmSource === 'prolink' ? 'ProDJ' : bpmSource === 'tcnet' ? 'TCNet' : bpmSource === 'stagelinq' ? 'StLq' : 'Tap'}
+          {bpmSource === 'prolink' ? 'ProDJ' : bpmSource === 'tcnet' ? 'TCNet' : bpmSource === 'stagelinq' ? 'StLq' : bpmSource === 'abletonlink' ? 'Link' : 'Tap'}
         </button>
         {isTapMode && (
           <Mappable id="bpm_tap">

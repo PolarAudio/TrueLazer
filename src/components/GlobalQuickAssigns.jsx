@@ -66,12 +66,20 @@ const GlobalQuickAssigns = ({ assigns, onUpdateKnob, onToggleButton, onAssign, o
                     const links = getControlLinks(knob);
                     const isAssigned = links.length > 0;
                     const labels = links.map(l => l.label || l.paramName || l.paramId).filter(Boolean);
+                    const linkRanges = links.map(l => `${l.min}|${l.max}|${l.step}`);
+                    const uniformRange = linkRanges.length === 0 || linkRanges.every(r => r === linkRanges[0]);
+                    const displayMin = uniformRange ? (knob?.min ?? links[0]?.min) : undefined;
+                    const displayMax = uniformRange ? (knob?.max ?? links[0]?.max) : undefined;
+                    const displayStep = uniformRange ? (knob?.step ?? links[0]?.step) : undefined;
                     return (
                         <Mappable key={`knob-${i}`} id={`quick_knob_${i}`}>
                             <RadialKnob 
                                 value={knob?.value || 0}
                                 label={knob?.label}
                                 isAssigned={isAssigned}
+                                min={displayMin}
+                                max={displayMax}
+                                step={displayStep}
                                 onChange={(val) => isAssigned && onUpdateKnob(i, val)}
                                 onContextMenu={(e) => handleContextMenu(e, 'knob', i, labels)}
                                 onDrop={(data) => {

@@ -1,9 +1,9 @@
-name: Build and Release
+﻿name: Build Main Release
 
 on:
   push:
     branches:
-      - dev
+      - main
 
 permissions:
   contents: write
@@ -24,12 +24,19 @@ jobs:
           node-version: 22
           cache: 'npm'
 
-      - name: Check if software version changed
+      - name: Check if final version changed
         id: check_version
         shell: bash
         run: |
           CURRENT_VERSION=$(node -p "require('./package.json').version")
           echo "Current version: $CURRENT_VERSION"
+
+          if [[ "$CURRENT_VERSION" == *-* ]]; then
+            echo "Version is prerelease ($CURRENT_VERSION). Main release workflow skips."
+            echo "version_changed=false" >> $GITHUB_OUTPUT
+            echo "current_version=$CURRENT_VERSION" >> $GITHUB_OUTPUT
+            exit 0
+          fi
 
           BEFORE_SHA="${{ github.event.before }}"
           if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
@@ -50,14 +57,19 @@ jobs:
             echo "version_changed=true" >> $GITHUB_OUTPUT
             echo "current_version=$CURRENT_VERSION" >> $GITHUB_OUTPUT
           else
-            echo "Version ($CURRENT_VERSION) did not change from previous version ($PREV_VERSION). Skipping build."
+            echo "Version ($CURRENT_VERSION) did not change. Skipping build."
             echo "version_changed=false" >> $GITHUB_OUTPUT
             echo "current_version=$CURRENT_VERSION" >> $GITHUB_OUTPUT
           fi
 
       - name: Install dependencies & build native addons
         if: steps.check_version.outputs.version_changed == 'true'
-        run: npm ci
+        shell: pwsh
+        run: |
+          npm ci --ignore-scripts
+          npm run patches
+          npm rebuild
+          npm run build-native
 
       - name: Build application
         if: steps.check_version.outputs.version_changed == 'true'

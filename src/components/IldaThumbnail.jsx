@@ -106,6 +106,7 @@ const IldaThumbnail = ({ frame, frames: framesProp, effects, progress = 0, width
       const fxContext = {
         time: performance.now(),
         progress: liveProgressOverride !== undefined ? liveProgressOverride : ctx.progress,
+        fps: FPS,
         effectStates: effectStatesRef.current,
         syncSettings: ctx.syncSettings,
         bpm: ctx.bpm,
@@ -155,6 +156,7 @@ const IldaThumbnail = ({ frame, frames: framesProp, effects, progress = 0, width
       const fxContext = {
         time: performance.now(),
         progress,
+        fps: FPS,
         effectStates: effectStatesRef.current,
         syncSettings: ctx.syncSettings,
         bpm: ctx.bpm,

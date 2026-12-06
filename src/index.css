@@ -408,6 +408,7 @@ body {
 }
 
 @supports (-webkit-touch-callout: none) {
+
   .ilda-player,
   .world-preview {
     max-height: -webkit-fill-available;
@@ -3055,6 +3056,35 @@ div[data-mappable-id^='quick_btn_'].unassigned:hover {
   flex: none;
 }
 
+.clip.pending-launch {
+  outline: 1px dashed var(--theme-color);
+  animation: pending-launch-pulse 0.8s ease-in-out infinite alternate;
+}
+
+@keyframes pending-launch-pulse {
+  from {
+    outline-color: var(--theme-color);
+  }
+
+  to {
+    outline-color: rgba(255, 255, 255, 0.25);
+  }
+}
+
+.clip_pending_badge {
+  top: 2px;
+  right: 2px;
+  padding: 1px 3px;
+  font-size: 8px;
+  font-weight: bold;
+  line-height: 1;
+  color: #000;
+  background: var(--theme-color);
+  border-radius: 2px;
+  pointer-events: none;
+  z-index: 5;
+}
+
 .ndi-item {
   background-color: #004a99 !important;
   color: white;
@@ -3660,9 +3690,9 @@ input[type="checkbox"].tl-checkbox:after {
   gap: 4px;
   padding: 0 6px;
   box-sizing: border-box;
-  background: linear-gradient(180deg, rgba(255,255,255,0.08), rgba(0,0,0,0.12));
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.08), rgba(0, 0, 0, 0.12));
   cursor: grab;
-  border-bottom: 1px solid rgba(255,255,255,0.12);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
 }
 
 .timeline-block:active {
@@ -4077,11 +4107,7 @@ input[type="checkbox"].tl-checkbox:after {
 }
 
 .timeline-auto-clip-grip {
-  position: absolute;
-  left: 0;
   right: 0;
-  top: 0;
-  height: 9px;
   border-radius: 2px 2px 0 0;
   background: rgba(255, 255, 255, 0.06);
   cursor: grab;

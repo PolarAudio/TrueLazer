@@ -1,4 +1,4 @@
-import React from 'react';
+﻿import React from 'react';
 import { useTranslation } from '../i18n';
 import CollapsiblePanel from './CollapsiblePanel';
 
@@ -11,7 +11,7 @@ const ClipPlaybackSettings = ({ settings, onUpdate, uiState, onUpdateUiState }) 
     speedMultiplier = 1,
     fps = 30,
     direction = 'forward',
-    style = 'loop'
+    style = 'loop',
   } = settings || {};
 
   const collapsedPanels = uiState?.collapsedPanels || {};
@@ -228,3 +228,4 @@ const ClipPlaybackSettings = ({ settings, onUpdate, uiState, onUpdateUiState }) 
 };
 
 export default ClipPlaybackSettings;
+
