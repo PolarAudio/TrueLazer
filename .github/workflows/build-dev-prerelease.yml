@@ -34,7 +34,21 @@ jobs:
           echo "current_version=$CURRENT_VERSION" >> $GITHUB_OUTPUT
           echo "Current version: $CURRENT_VERSION"
 
+      - name: Check prerelease version
+        id: version_gate
+        shell: bash
+        run: |
+          CURRENT_VERSION="${{ steps.get_version.outputs.current_version }}"
+          if [[ "$CURRENT_VERSION" == *-experimental* || "$CURRENT_VERSION" == *-patch* ]]; then
+            echo "should_release=true" >> $GITHUB_OUTPUT
+            echo "Version is a dev prerelease ($CURRENT_VERSION) - build will run."
+          else
+            echo "should_release=false" >> $GITHUB_OUTPUT
+            echo "Version is not -experimental/-patch ($CURRENT_VERSION) - skipping dev prerelease build."
+          fi
+
       - name: Install dependencies & build native addons
+        if: github.event_name == 'workflow_dispatch' || steps.version_gate.outputs.should_release == 'true'
         shell: pwsh
         run: |
           npm ci --ignore-scripts
@@ -43,9 +57,11 @@ jobs:
           npm run build-native
 
       - name: Build application
+        if: github.event_name == 'workflow_dispatch' || steps.version_gate.outputs.should_release == 'true'
         run: npm run build
 
       - name: Create GitHub Prerelease
+        if: github.event_name == 'workflow_dispatch' || steps.version_gate.outputs.should_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.get_version.outputs.current_version }}
