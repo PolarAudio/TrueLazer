@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useTranslation } from '../i18n';
+import OutputMatrixLayout from './OutputMatrixLayout';
 import { PRESET_ORDER, DEFAULT_PRESET, getPreset } from '../utils/hardwarePresets';
 import { TARGET_MODES } from '../utils/speedTarget';
 import {
@@ -658,6 +659,7 @@ const OutputCanvas = ({
 const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUpdateDacSettings, sentFramesRef, initialOutputId = null }) => {
   const { t } = useTranslation();
   const [selectedOutputId, setSelectedOutputId] = useState(initialOutputId);
+  const [matrixMode, setMatrixMode] = useState(false);
   const [selectedZoneIndex, setSelectedZoneIndex] = useState(null);
   const [gridSize, setGridSize] = useState(20);
   const [snapToGrid, setSnapToGrid] = useState(false);
@@ -1030,6 +1032,7 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
       <div className="output-settings-modal-content">
         <div className="output-settings-header">
           <h2>{t('outputSettings.title')}</h2>
+            <button className="save-btn" onClick={() => setMatrixMode((m) => !m)} title="MAtrix 2D layout">{matrixMode ? 'List' : 'MAtrix'}</button>
           <div className="output-settings-header-actions">
             {saveStatus && <span className="output-settings-save-status">{t('outputSettings.' + saveStatus)}</span>}
             <button className="save-btn" onClick={undo} disabled={!canUndo} title={t('outputSettings.undoTitle')}>{t('common.undo')}</button>
@@ -1048,7 +1051,16 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
         </div>
         {fileStatus && <div className="output-settings-file-status">{fileStatus}</div>}
         
-        <div className="output-settings-body">
+        <div className={`output-settings-body${matrixMode ? ' matrix-layout-mode' : ''}`}>
+          {matrixMode ? (
+              <OutputMatrixLayout
+                  outputs={outputs}
+                  dacSettings={dacSettings || {}}
+                  selectedOutputId={selectedOutputId}
+                  onSelectOutput={(id) => setSelectedOutputId(id)}
+                  onMoveOutput={(id, x, y) => { const current = (dacSettings && dacSettings[id]) || {}; applySettings(id, { ...current, matrixX: x, matrixY: y }); }}
+              />
+          ) : null}
           {/* Left Column: Output List */}
           <div className="output-settings-col">
             <div className="settings-group">
