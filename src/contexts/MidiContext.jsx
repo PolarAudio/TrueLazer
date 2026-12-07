@@ -232,8 +232,10 @@ export const MidiProvider = ({ children, onMidiCommand, theme = 'orange', enable
     if (selectedMidiInputId && window.electronAPI && window.electronAPI.saveSelectedMidiInput) {
         window.electronAPI.saveSelectedMidiInput(selectedMidiInputId);
     }
-    if (selectedMidiInputId && midiInitialized) {
-        initializeApc40(selectedMidiInputId);
+    if (midiInitialized) {
+        for (const input of (midiInputs || [])) {
+            if (input && input.id) initializeApc40(input.id);
+        }
     }
   }, [selectedMidiInputId, midiInitialized, midiInputs]);
 
@@ -275,7 +277,7 @@ export const MidiProvider = ({ children, onMidiCommand, theme = 'orange', enable
         if (midiType === 'note') {
             // Use blinkMode + 1 as the channel (WebMidi is 1-indexed)
             const targetChannel = overrideChannel !== null ? overrideChannel : (assignment.blinkMode !== undefined ? (assignment.blinkMode + 1) : parseInt(channelStr));
-            const outputId = assignment.outputDeviceId || selectedMidiInputId;
+            const outputId = assignment.outputDeviceId || selectedMidiInputId || midiInputs[0]?.id;
             
             if (outputId && outputId !== 'any') {
                 const velocity = resolveVelocity(assignment, value, status);
@@ -283,22 +285,26 @@ export const MidiProvider = ({ children, onMidiCommand, theme = 'orange', enable
             }
         }
     });
-  }, [selectedMidiInputId, midiInitialized, feedbackMap, theme]);
+  }, [selectedMidiInputId, midiInitialized, feedbackMap, theme, midiInputs]);
 
-  // Listen to MIDI events - Only re-bind when the ACTUAL device changes
+  // Listen to ALL available MIDI inputs simultaneously.
+  // selectedMidiInputId is still used for output/feedback + saved preference,
+  // but it no longer gates which devices can trigger mappings.
   useEffect(() => {
-    let cleanup = () => {};
-    if (selectedMidiInputId) {
-      console.log(`MIDI: Binding listener for: ${selectedMidiInputId}`);
-      cleanup = listenToMidiInput(selectedMidiInputId, (event) => {
+    const cleanups = [];
+    for (const input of (midiInputs || [])) {
+      if (!input || !input.id) continue;
+      console.log(`MIDI: Binding listener for: ${input.id}`);
+      const off = listenToMidiInput(input.id, (event) => {
         if (isMappingRef.current) {
             setLastMidiEvent(event);
         }
         handleIncomingMidi(event);
       });
+      cleanups.push(off);
     }
-    return cleanup;
-  }, [selectedMidiInputId, midiInputs]); // Removed volatile refs from dependencies
+    return () => { for (const off of cleanups) off(); };
+  }, [midiInputs]); // rebind on hotplug; uses refs for volatile state
 
   const getMappingKey = (type, channel, address) => {
       const midiType = (type === 'noteon' || type === 'noteoff') ? 'note' : 'cc';
@@ -342,8 +348,8 @@ export const MidiProvider = ({ children, onMidiCommand, theme = 'orange', enable
         controlId: learningId,
         requiresShift: requiresShift,
         targetType: 'position', // Default: 'position', 'selectedLayer', 'thisClip'
-        inputDeviceId: selectedMidiInputId,
-        outputDeviceId: selectedMidiInputId,
+        inputDeviceId: event.deviceId || selectedMidiInputId || 'any',
+        outputDeviceId: event.deviceId || selectedMidiInputId || 'any',
         label: `${requiresShift ? '⇧' : ''}CH${event.channel}:${addressLabel}`,
         feedbackMode,
         feedbackConfig,
@@ -353,7 +359,7 @@ export const MidiProvider = ({ children, onMidiCommand, theme = 'orange', enable
       setMappings(prev => {
           const currentForKey = prev[key] || [];
           // Avoid duplicate assignments for the SAME controlId on the SAME key
-          if (currentForKey.some(a => a.controlId === learningId)) return prev;
+          if (currentForKey.some(a => a.controlId === learningId && (a.inputDeviceId || 'any') === (newAssignment.inputDeviceId || 'any'))) return prev;
           return {
               ...prev,
               [key]: [...currentForKey, newAssignment]
@@ -374,7 +380,7 @@ export const MidiProvider = ({ children, onMidiCommand, theme = 'orange', enable
             const shiftMatch = !isNote || (!!assignment.requiresShift === isShiftDownRef.current);
             
             // Device filtering (if specified)
-            const deviceMatch = !assignment.inputDeviceId || assignment.inputDeviceId === 'any' || assignment.inputDeviceId === selectedMidiInputId;
+            const deviceMatch = !assignment.inputDeviceId || assignment.inputDeviceId === 'any' || assignment.inputDeviceId === event.deviceId;
 
             if (shiftMatch && deviceMatch) {
                 if (onMidiCommandRef.current) {

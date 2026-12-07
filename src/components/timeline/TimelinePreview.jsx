@@ -28,7 +28,7 @@ function scaleRgb(points, factor) {
  * needs the playhead time.
  */
 const TimelinePreview = ({
-    previewFrame, getCompiledFrame, playheadSec }) => {
+    previewFrame, getCompiledFrame, playheadSec, previewChannelId = null }) => {
     const { t } = useTranslation();
     const { state, dacOutputSettings } = useTimeline();
     const canvasRef = useRef(null);
@@ -42,9 +42,11 @@ const TimelinePreview = ({
     const lastCompileAtRef = useRef(0);
 
     const selectedId =
-        state.settings.selectedChannelId && state.channels[state.settings.selectedChannelId]
-            ? state.settings.selectedChannelId
-            : state.channelOrder[0] || null;
+        previewChannelId && state.channels[previewChannelId]
+            ? previewChannelId
+            : (state.settings.selectedChannelId && state.channels[state.settings.selectedChannelId]
+                ? state.settings.selectedChannelId
+                : state.channelOrder[0] || null);
     const channel = selectedId ? state.channels[selectedId] : null;
     const outputs = channel ? getChannelOutputs(channel) : [];
     flipRef.current = outputs.length === 1 ? outputs[0] : null;
@@ -72,6 +74,8 @@ const TimelinePreview = ({
                     eid: c.effectId || null, pid: c.paramId || null,
                     gid: c.genId || null, gpid: c.genParamId || null,
                     v: c.values || null,
+                    keyframes: c.keyframes || null,
+                    color: c.color || null, muted: !!c.muted,
                 })),
                 keys: l.keyframes || null,
             };

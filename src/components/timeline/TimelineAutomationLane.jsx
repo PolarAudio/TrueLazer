@@ -12,6 +12,8 @@ import { effectDefinitions } from '../../utils/effectDefinitions';
 import { generatorDefinitions } from '../../utils/generatorDefinitions';
 import { timeToPx, snapToGrid, beatDuration } from '../../utils/timelineTime';
 import { HEADER_W, AUTO_ROW_H } from './layout';
+import { clipBlockStyle } from '../../utils/timelineClipColor';
+import paletteFillUrl from 'bootstrap-icons/icons/palette-fill.svg?url';
 
 // Editing ranges the header graph normalizes for LEGACY scalar lanes (y-up in
 // 0..1 mapped to vSpan). Effect/gen clips derive their range from the linked
@@ -235,6 +237,8 @@ const TimelineAutomationLane = ({ lane, gridW, pxPerSecond, snapMode, bpm, fps, 
             const t = d.clip ? clamp(g - d.clip.startTime, 0, d.clip.duration) : g;
             const v = clamp(d.maps.valueForY(y), d.maps.range.min, d.maps.range.max);
             actions.updateKeyframe(lane.id, d.id, { time: t, value: v });
+            const absTime = (d.clip ? d.clip.startTime : 0) + t;
+            window.dispatchEvent(new CustomEvent('tl-effect-preview-seek', { detail: { time: absTime, laneId: lane.id, channelId: lane.channelId } }));
         }
     };
 
@@ -301,6 +305,7 @@ const TimelineAutomationLane = ({ lane, gridW, pxPerSecond, snapMode, bpm, fps, 
         const v = evaluateKeyframes(c.keyframes, Math.max(0, relRaw), laneDefaultValue(c));
         actions.addKeyframe(lane.id, { time: rel, value: clamp(v, maps.range.min, maps.range.max), easing: 'linear' }, c.id);
         actions.selectKeyframe(null, null); // clicking empty clip space clears selection
+        window.dispatchEvent(new CustomEvent('tl-effect-preview-seek', { detail: { time: c.startTime + rel, laneId: lane.id, channelId: lane.channelId } }));
     };
 
     // On pointer-down, freeze the whole drag GROUP (the current multi-selection,
@@ -489,6 +494,13 @@ const TimelineAutomationLane = ({ lane, gridW, pxPerSecond, snapMode, bpm, fps, 
         closeMenu();
     };
 
+    const applyClipEasing = (c, id) => {
+        if (!c || c.id == null) return;
+        for (const kf of (c.keyframes || [])) {
+            actions.updateKeyframe(lane.id, kf.id, { easing: id, tension: null });
+        }
+    };
+
     const deleteClip = (e, c) => {
         e.preventDefault();
         e.stopPropagation();
@@ -578,17 +590,25 @@ const TimelineAutomationLane = ({ lane, gridW, pxPerSecond, snapMode, bpm, fps, 
                     const kfs = (c.keyframes || []).slice().sort((a, b) => a.time - b.time);
                     const cMaps = mapsFor(getLaneRange(c));
                     const path = clipBodyPath(c);
+                    const autoColorStyle = clipBlockStyle(c);
                     return (
                         <div
                             key={c.id || lane.id}
-                            className={`timeline-auto-clip${isSel ? ' selected' : ''}${c.legacy ? ' legacy' : ''}`}
-                            style={{ left: timeToPx(c.startTime, pxPerSecond), width: clipW }}
+                            className={`timeline-auto-clip${isSel ? ' selected' : ''}${c.legacy ? ' legacy' : ''}${c.color ? ' custom-color' : ''}`}
+                            style={autoColorStyle ? { left: timeToPx(c.startTime, pxPerSecond), width: clipW, ...autoColorStyle } : { left: timeToPx(c.startTime, pxPerSecond), width: clipW }}
                             data-auto-clip-id={c.id}
                             data-lane-id={lane.id}
                             onPointerDown={(e) => addKfInClip(e, c)}
                             onDoubleClick={(e) => e.stopPropagation()}
                             onContextMenu={(e) => deleteClip(e, c)}
+                            onMouseEnter={() => { if (c.id != null) window.dispatchEvent(new CustomEvent('tl-effect-hover', { detail: { active: true, channelId: lane.channelId, laneId: lane.id, clipId: c.id, start: c.startTime, duration: c.duration } })); }}
+                            onMouseLeave={() => { if (c.id != null) window.dispatchEvent(new CustomEvent('tl-effect-hover', { detail: { active: false, laneId: lane.id, clipId: c.id } })); }}
                         >
+                            <div className="timeline-auto-scale" style={{ top: PAD, height: innerH }}>
+                                <span className="timeline-auto-scale-tick top" style={{ top: PAD }}>{cMaps.range.max}</span>
+                                <span className="timeline-auto-scale-tick bottom" style={{ top: PAD + innerH }}>{cMaps.range.min}</span>
+                                <span className="timeline-auto-scale-tick mid" style={{ top: H / 2 }}>{((cMaps.range.min + cMaps.range.max) / 2).toFixed(2)}</span>
+                            </div>
                             <div className="timeline-auto-mid" style={{ top: H / 2 }} />
                             {path && (
                                 <svg className="timeline-auto-svg" width={clipW} height={H}>
@@ -606,6 +626,39 @@ const TimelineAutomationLane = ({ lane, gridW, pxPerSecond, snapMode, bpm, fps, 
                                 onContextMenu={(e) => deleteClip(e, c)}
                             >
                                 <span className="timeline-auto-clip-label">{translatedClipLaneLabel(c, t)}</span>
+                                <span className="timeline-auto-header-buttons" style={{ marginLeft: 'auto', display: 'inline-flex', gap: '4px', alignItems: 'center' }}>
+                                    <select
+                                        className="timeline-auto-clip-preset"
+                                        title="Curve preset"
+                                        value=""
+                                        onPointerDown={(e) => e.stopPropagation()}
+                                        onClick={(e) => e.stopPropagation()}
+                                        onChange={(e) => { e.stopPropagation(); applyClipEasing(c, e.target.value); }}
+                                        style={{ fontSize: '8px', maxWidth: '54px', background: '#333', border: '1px solid #555', color: 'white' }}
+                                    >
+                                        <option value="">⌄</option>
+                                        {EASING_OPTIONS.map((opt) => <option key={opt.id} value={opt.id}>{opt.label}</option>)}
+                                    </select>
+                                    <button
+                                        className="timeline-icon-btn"
+                                        title="Change color"
+                                        onPointerDown={(e) => e.stopPropagation()}
+                                        onClick={(e) => { e.stopPropagation(); e.currentTarget.nextSibling?.click?.(); }}
+                                        style={{ padding: '0 2px', display: 'inline-flex', alignItems: 'center', color: '#fff' }}
+                                    >
+                                        <img src={paletteFillUrl} width="11" height="11" alt="" aria-hidden="true" style={{ display: 'block', filter: 'brightness(0) invert(1)' }} />
+                                    </button>
+                                    <input
+                                        type="color"
+                                        value={c.color || '#3a4252'}
+                                        onPointerDown={(e) => e.stopPropagation()}
+                                        onClick={(e) => e.stopPropagation()}
+                                        onChange={(e) => { e.stopPropagation(); actions.updateAutoClip(lane.id, c.id, { color: e.target.value }); }}
+                                        style={{ width: '14px', height: '14px', padding: 0, border: 'none', background: 'transparent', position: 'absolute', opacity: 0, pointerEvents: 'none' }}
+                                        tabIndex={-1}
+                                        aria-label="Effect clip color"
+                                    />
+                                </span>
                                 {c.id != null && (
                                     <button
                                         className={`timeline-clip-mute small${c.muted ? ' active' : ''}`}
@@ -676,6 +729,8 @@ const TimelineAutomationLane = ({ lane, gridW, pxPerSecond, snapMode, bpm, fps, 
                                     onPointerCancel={endDrag}
                                     onDoubleClick={(e) => remove(e, kf)}
                                     onContextMenu={(e) => openContextMenu(e, kf)}
+                                    onMouseEnter={() => window.dispatchEvent(new CustomEvent('tl-effect-hover-point', { detail: { active: true, channelId: lane.channelId, laneId: lane.id, clipId: c.id, start: c.startTime, duration: c.duration, time: c.startTime + kf.time } }))}
+                                    onMouseLeave={() => window.dispatchEvent(new CustomEvent('tl-effect-hover-point', { detail: { active: false, laneId: lane.id, clipId: c.id } }))}
                                 />
                             ))}
                         </div>

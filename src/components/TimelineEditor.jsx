@@ -66,6 +66,60 @@ const TimelineEditor = ({ onBack }) => {
     const { state, actions, loadTimelineAudio } = useTimeline();
     const { t } = useTranslation();
     const pb = useTimelinePlayback();
+    const [effectPreview, setEffectPreview] = useState(null);
+
+    // Hover-loop for a single effect clip when global transport is stopped/paused.
+    useEffect(() => {
+        if (!effectPreview || pb.isPlaying || pb.externalRunning || effectPreview.pointMode) return;
+        let raf;
+        const t0 = performance.now();
+        const start = effectPreview.start || 0;
+        const dur = Math.max(0.001, effectPreview.duration || 1);
+        const loop = (now) => {
+            const local = ((now - t0) / 1000) % dur;
+            setEffectPreview((cur) => cur ? { ...cur, time: start + local } : cur);
+            raf = requestAnimationFrame(loop);
+        };
+        raf = requestAnimationFrame(loop);
+        return () => cancelAnimationFrame(raf);
+    }, [effectPreview?.laneId, effectPreview?.clipId, effectPreview?.start, effectPreview?.duration, effectPreview?.pointMode, pb.isPlaying, pb.externalRunning]);
+    useEffect(() => {
+        const onSeek = (e) => {
+            const time = Number(e?.detail?.time);
+            if (!Number.isFinite(time)) return;
+            if (!pb.isPlaying && !pb.externalRunning) pb.seek(time);
+            setEffectPreview((cur) => cur ? { ...cur, time } : cur);
+        };
+        const onHover = (e) => {
+            const d = e?.detail || {};
+            if (!d.active) { setEffectPreview(null); return; }
+            if (pb.isPlaying || pb.externalRunning) return; // don't mix with global play
+            setEffectPreview({ channelId: d.channelId || null, laneId: d.laneId || null, clipId: d.clipId || null, start: d.start || 0, duration: d.duration || 1, time: d.start || 0 });
+        };
+        const onPoint = (e) => {
+            const d = e?.detail || {};
+            if (pb.isPlaying || pb.externalRunning) return;
+            if (!d.active) {
+                // leaving a point restores whole-effect hover loop
+                setEffectPreview((cur) => cur ? { ...cur, pointMode: false, time: cur.start || cur.time || 0 } : cur);
+                return;
+            }
+            setEffectPreview((cur) => ({
+                ...(cur || {}),
+                channelId: d.channelId || cur?.channelId || null,
+                laneId: d.laneId || cur?.laneId || null,
+                clipId: d.clipId || cur?.clipId || null,
+                start: d.start ?? cur?.start ?? 0,
+                duration: d.duration ?? cur?.duration ?? 1,
+                pointMode: true,
+                time: d.time,
+            }));
+        };
+        window.addEventListener('tl-effect-preview-seek', onSeek);
+        window.addEventListener('tl-effect-hover', onHover);
+        window.addEventListener('tl-effect-hover-point', onPoint);
+        return () => { window.removeEventListener('tl-effect-preview-seek', onSeek); window.removeEventListener('tl-effect-hover', onHover); window.removeEventListener('tl-effect-hover-point', onPoint); };
+    }, [pb]);
 
     const gridRef = useRef(null);
     const [viewportW, setViewportW] = useState(1000);
@@ -551,7 +605,8 @@ const TimelineEditor = ({ onBack }) => {
                     onSeek={pb.seek}
                     previewFrame={pb.previewFrame}
                     getCompiledFrame={pb.getCompiledFrame}
-                    playheadSec={pb.playheadSec}
+                    playheadSec={effectPreview?.time ?? pb.playheadSec}
+                    previewChannelId={effectPreview?.channelId || null}
                 />
 
                 {drawerOpen && (

@@ -985,7 +985,7 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
           showFileStatus(t('outputSettings.importNoOutputs'));
           return;
       }
-      const { matched, unmatched } = matchOutputs(parsed.outputs, outputs.map((o) => o.id));
+      const { matched, unmatched } = matchOutputs(parsed.outputs, outputs.map((o) => o.id), outputs);
       const matchedCount = Object.keys(matched).length;
       if (matchedCount === 0) {
           showFileStatus(

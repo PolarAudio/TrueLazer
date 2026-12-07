@@ -26,6 +26,8 @@ import GeneralSettingsWindow from './components/GeneralSettingsWindow';
 import LinkSyncSettingsWindow from './components/LinkSyncSettingsWindow';
 import OutputProcessingWindow from './components/OutputProcessingWindow';
 import RelocateModal from './components/RelocateModal';
+import DacRelocateModal from './components/DacRelocateModal';
+import { remapStateDacs } from './utils/dacRelocate';
 import ClipExportWarningModal from './components/ClipExportWarningModal';
 import Mappable from './components/Mappable';
 import ErrorBoundary from './components/ErrorBoundary';
@@ -340,6 +342,9 @@ function reducer(state, action) {
         // Replace the whole map - used when the main process announces that
         // the settings changed somewhere else (the Timeline's Output panel),
         // so this side stops working from a stale copy.
+        case 'RELOCATE_DACS': {
+            return remapStateDacs(state, action.payload || []);
+        }
         case 'SET_DAC_OUTPUT_SETTINGS_MAP': {
             return { ...state, dacOutputSettings: action.payload || {} };
         }
@@ -2445,6 +2450,7 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
     const [activeBottomTab_1, setActiveBottomTab_1] = useState('files');
     const [activeBottomTab_2, setActiveBottomTab_2] = useState('clip');
     const [missingFiles, setMissingFiles] = useState([]);
+    const [showDacRelocate, setShowDacRelocate] = useState(false);
 
     // Refs for performance tracking
     const previewFrameCountRef = useRef(0);
@@ -8421,6 +8427,7 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                     dacSettings={dacOutputSettings}
                     onUpdateDacSettings={handleUpdateDacSettings}
                     onApplyGroup={handleApplyDacGroup}
+                    onRelocate={() => setShowDacRelocate(true)}
                 />
 
                 <SettingsPanel
@@ -8648,6 +8655,16 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                         missingFiles={missingFiles}
                         onRelocate={handleRelocate}
                         onClose={() => setMissingFiles([])}
+                    />
+                    <DacRelocateModal
+                        show={showDacRelocate}
+                        savedDacs={[
+                            ...(state.layerAssignedDacs || []).flat(),
+                            ...(state.clipContents || []).flat(2).flatMap((clip) => (clip && clip.assignedDacs) || [])
+                        ]}
+                        discoveredDacs={dacs}
+                        onApply={(remap) => { dispatch({ type: 'RELOCATE_DACS', payload: remap }); setShowDacRelocate(false); }}
+                        onClose={() => setShowDacRelocate(false)}
                     />
                     <ClipExportWarningModal
                         show={!!exportTimingWarning}

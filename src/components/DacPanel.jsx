@@ -4,7 +4,7 @@ import Mappable from './Mappable';
 import { discoverDacOutputs } from '../utils/dacDiscovery';
 import { useTranslation } from '../i18n';
 
-const DacPanel = ({ dacs = [], onDacSelected, onDacsDiscovered, dacSettings = {}, onUpdateDacSettings, onApplyGroup }) => {
+const DacPanel = ({ dacs = [], onDacSelected, onDacsDiscovered, dacSettings = {}, onUpdateDacSettings, onApplyGroup, onRelocate }) => {
   const { t } = useTranslation();
   const [isScanning, setIsScanning] = useState(false);
   const [selectedDac, setSelectedDac] = useState(null);
@@ -180,6 +180,7 @@ const DacPanel = ({ dacs = [], onDacSelected, onDacsDiscovered, dacSettings = {}
         >
             {isScanning ? t('dac.scanning') : t('dac.scan')}
         </button>
+        <button type="button" className="scan-dacs-btn" onClick={onRelocate} title="Relocate/re-map saved channels to discovered" style={{ marginLeft: '6px' }}>RELOCATE</button>
       </div>
       <div className="dac-list">
         {dacs.map((dac) => (

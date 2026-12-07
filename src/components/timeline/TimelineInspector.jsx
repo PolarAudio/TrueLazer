@@ -521,7 +521,7 @@ const AutomationLaneInfo = ({ lane }) => {
     );
 };
 
-const TimelineInspector = ({ onSeek, previewFrame, getCompiledFrame, playheadSec }) => {
+const TimelineInspector = ({ onSeek, previewFrame, getCompiledFrame, playheadSec, previewChannelId = null }) => {
     const { state, actions, dacOutputSettings, updateDacOutputSetting } = useTimeline();
     const { t } = useTranslation();
     const selectedIds = state.settings.selectedCueIds || [];
@@ -623,7 +623,7 @@ const TimelineInspector = ({ onSeek, previewFrame, getCompiledFrame, playheadSec
     return (
         <div className="timeline-inspector">
             <h3>{t('ui.inspector')}</h3>
-            {previewFrame && <TimelinePreview previewFrame={previewFrame} getCompiledFrame={getCompiledFrame} playheadSec={playheadSec} />}
+            {previewFrame && <TimelinePreview previewFrame={previewFrame} getCompiledFrame={getCompiledFrame} playheadSec={playheadSec} previewChannelId={previewChannelId} />}
 
             {multiAutoClips ? (
                 <div className="timeline-inspector-section timeline-multi-summary">
