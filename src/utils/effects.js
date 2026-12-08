@@ -1,6 +1,7 @@
 import { effectDefinitions } from './effectDefinitions';
 import { reduceFramePoints } from './pointReducer';
 import { evaluateEnvelope, isEnvelopeEnabled, mapEnvelopeToRange, shouldUseQuantize } from './envelopeCurve';
+import { matrixChannelSteps } from './matrixEffects';
 
 // Hard safety cap for the per-frame effect pipeline. Effects that multiply
 // points (mirror additive, delay/chase in frame mode) compound multiplicatively,
@@ -1452,7 +1453,27 @@ function applyDelay(points, numPoints, params, effectStates, instanceId, context
         let channelDelayMap = new Map();
         let maxStep = 0;
         const isCustom = useCustomOrder || params.delayMode === 'channel';
-        if (isCustom) {
+        if ((params.matrixMode || params.useMatrix) && mode === 'channel') {
+            // MAtrix replaces the direction distribution: each DAC's delay
+            // step comes from its matrix position (saved-group order), so
+            // mirrored wings (e.g. ch1+ch16) share the same echo timing.
+            // Distribution keys remain physical DAC indices.
+            const selection = resolveMatrixGroupSelection(assignedDacs || [], params);
+            const N = (assignedDacs && assignedDacs.length ? assignedDacs.length : 1) || 1;
+            const info = matrixChannelSteps(N, {
+                groupCount: params.matrixGroupCount ?? params.groupCount ?? 1,
+                blockSize: params.matrixBlockSize ?? params.blockSize ?? 1,
+                wingCount: params.matrixWingCount ?? params.wingCount ?? 1,
+                direction: params.matrixDirection ?? delayDirection ?? 'left_to_right',
+            });
+            for (let physicalIndex = 0; physicalIndex < N; physicalIndex++) {
+                const matrixIndex = Number.isFinite(selection.matrixIndexByPhysical[physicalIndex])
+                    ? selection.matrixIndexByPhysical[physicalIndex] : physicalIndex;
+                const step = info.steps[matrixIndex] || 0;
+                channelDelayMap.set(physicalIndex, step);
+                maxStep = Math.max(maxStep, step);
+            }
+        } else if (isCustom) {
             const list = resolveChannelStepOrder(customOrder, assignedDacs);
             list.forEach((dacIdx, step) => { channelDelayMap.set(dacIdx, step); maxStep = Math.max(maxStep, step); });
         } else {
@@ -1600,7 +1621,147 @@ function wrapChasePhase(rawPhase, cycleLength, playstyle, holdStep = cycleLength
     return ((rawPhase % span) + span) % span;
 }
 
+function matrixDacKey(d) {
+    return d && d.ip !== undefined ? `${d.ip}:${d.channel !== undefined ? d.channel : ''}` : null;
+}
+
+function readSavedMatrixGroups() {
+    try { return (typeof localStorage !== 'undefined' ? JSON.parse(localStorage.getItem('truelazer.matrix.groups') || '[]') : []) || []; }
+    catch { return []; }
+}
+
+// A saved MAtrix group supplies ONLY the output order: which physical DAC
+// sits at which matrix position. The effect's own Groups/Blocks/Wings
+// sliders always win over the GBW stored with the group (the editor copies
+// the saved GBW into the sliders when a group is picked, so they stay
+// editable afterwards instead of being silently overridden per frame).
+//
+// Returns the matrix-ordered DAC list plus both directions of the
+// physical <-> matrix position map. Distribution keys stay PHYSICAL
+// (indexed by the caller's assignedDacs order, which is what the DAC send
+// path slices by); only the step lookup goes through the matrix position.
+// DACs that are not part of the saved group keep the tail positions in
+// their assigned order instead of being dropped.
+function resolveMatrixGroupSelection(assignedDacs = [], params = {}) {
+    const base = Array.isArray(assignedDacs) ? assignedDacs : [];
+    const identity = () => ({
+        assignedDacs: base,
+        params,
+        physicalIndexByMatrix: base.map((_, i) => i),
+        matrixIndexByPhysical: base.map((_, i) => i),
+    });
+    const groupName = params.matrixGroupName || params.matrixGroup || params.groupName || '';
+    if (!groupName) return identity();
+    const groups = readSavedMatrixGroups();
+    const group = groups.find((g) => g && g.name === groupName);
+    if (!group) return identity();
+    const wanted = Array.isArray(group.outputs) ? group.outputs : [];
+
+    const queuesByKey = new Map();
+    base.forEach((dac, physicalIndex) => {
+        const key = matrixDacKey(dac);
+        if (!key) return;
+        if (!queuesByKey.has(key)) queuesByKey.set(key, []);
+        queuesByKey.get(key).push(physicalIndex);
+    });
+    const picked = [];
+    for (const id of wanted) {
+        const queue = queuesByKey.get(String(id));
+        if (queue && queue.length) picked.push(queue.shift());
+    }
+    if (!picked.length) return identity();
+    const pickedSet = new Set(picked);
+    const remaining = base.map((_, i) => i).filter((i) => !pickedSet.has(i));
+    const physicalIndexByMatrix = [...picked, ...remaining];
+    const matrixIndexByPhysical = new Array(base.length).fill(0);
+    physicalIndexByMatrix.forEach((physicalIndex, matrixIndex) => {
+        matrixIndexByPhysical[physicalIndex] = matrixIndex;
+    });
+    return {
+        assignedDacs: physicalIndexByMatrix.map((i) => base[i]),
+        params,
+        physicalIndexByMatrix,
+        matrixIndexByPhysical,
+    };
+}
+
+function applyMatrixChase(points, numPoints, params, time, context = {}) {
+    const { assignedDacs: rawAssignedDacs = [], fps = 30, bpm = 120 } = context;
+    const matrixSelection = resolveMatrixGroupSelection(rawAssignedDacs, params || {});
+    params = matrixSelection.params;
+    const numChannels = (rawAssignedDacs && rawAssignedDacs.length ? rawAssignedDacs.length : 1) || 1;
+    const playstyle = params.playstyle || 'repeat';
+    const speed = Number.isFinite(Number(params.speed)) ? Number(params.speed) : 1;
+    const emptyStep = params.emptyStep !== false;
+    const window = Number.isFinite(Number(params.overlap)) ? Math.max(1, Number(params.overlap)) : 1;
+
+    const chaseClock = params.clock || 'time';
+    const clockRate = chaseClock === 'fps' ? Math.max(1, fps) : chaseClock === 'bpm' ? Math.max(0, bpm) / 60 : 1;
+
+    const info = matrixChannelSteps(numChannels, {
+        groupCount: params.matrixGroupCount ?? params.groupCount ?? 1,
+        blockSize: params.matrixBlockSize ?? params.blockSize ?? 1,
+        wingCount: params.matrixWingCount ?? params.wingCount ?? 1,
+        direction: params.matrixDirection ?? params.direction ?? 'left_to_right',
+    });
+
+    const rawPhase = chasePhaseAt(context, time, info.numSteps, clockRate, speed);
+    const wrappedPlaystyle = playstyle === 'once' ? 'once' : (playstyle === 'bounce' ? 'bounce' : 'loop');
+    // Distribution keys are physical DAC indices; the MAtrix step for a DAC
+    // comes from its matrix position (saved-group order), not its slice key.
+    const matrixIndexForPhysical = (physicalIndex) => {
+        const mapped = matrixSelection.matrixIndexByPhysical[physicalIndex];
+        return Number.isFinite(mapped) ? mapped : physicalIndex;
+    };
+    const intensityFor = (physicalIndex) => {
+        const matrixIndex = matrixIndexForPhysical(physicalIndex);
+        const stepIndex = info.steps[matrixIndex] || 0;
+        const groupId = info.groupIds[matrixIndex] || 0;
+        const realCycleLength = Math.max(1, info.groupCounts[groupId] || 1);
+        const cycleSpan = realCycleLength + (emptyStep ? 1 : 0);
+        const t = wrapChasePhase(rawPhase, cycleSpan, wrappedPlaystyle, realCycleLength - 1);
+        return chaseStepIntensity(stepIndex, t, cycleSpan, window, params.decay);
+    };
+
+    // If input is already per-channel concatenated, modulate each per-DAC slice
+    // in place shape-preservingly. MAtrix only changes which output sees which
+    // step in the ordered sequence; it does NOT override Chase dimmer controls.
+    const sourceDists = points._channelDistributions;
+    if (sourceDists && sourceDists.size > 0) {
+        const newBuffer = new Float32Array(points);
+        for (const [dacIndex, dist] of sourceDists.entries()) {
+            const intensity = intensityFor(dacIndex);
+            for (let i = 0; i < dist.length; i += 8) {
+                const dstOff = dist.start + i;
+                newBuffer[dstOff + 3] *= intensity; newBuffer[dstOff + 4] *= intensity; newBuffer[dstOff + 5] *= intensity;
+                if (intensity < 0.05 || newBuffer[dstOff + 6] > 0.5) { newBuffer[dstOff + 6] = 1; newBuffer[dstOff + 3] = 0; newBuffer[dstOff + 4] = 0; newBuffer[dstOff + 5] = 0; }
+            }
+        }
+        newBuffer._channelDistributions = sourceDists;
+        return newBuffer;
+    }
+
+    const totalPoints = numPoints * numChannels;
+    const newBuffer = new Float32Array(totalPoints * 8);
+    const distributions = new Map();
+
+    for (let dacIndex = 0; dacIndex < numChannels; dacIndex++) {
+        const intensity = intensityFor(dacIndex);
+        const startOffset = dacIndex * numPoints * 8;
+        for (let i = 0; i < numPoints; i++) {
+            const srcOff = i * 8; const dstOff = startOffset + i * 8;
+            newBuffer.set(points.subarray(srcOff, srcOff + 8), dstOff);
+            newBuffer[dstOff + 3] *= intensity; newBuffer[dstOff + 4] *= intensity; newBuffer[dstOff + 5] *= intensity;
+            if (intensity < 0.05 || newBuffer[dstOff + 6] > 0.5) { newBuffer[dstOff + 6] = 1; newBuffer[dstOff + 3] = 0; newBuffer[dstOff + 4] = 0; newBuffer[dstOff + 5] = 0; }
+        }
+        distributions.set(dacIndex, { start: startOffset, length: numPoints * 8 });
+    }
+    newBuffer._channelDistributions = distributions;
+    return newBuffer;
+}
+
 export function applyChase(points, numPoints, params, time, context = {}) {
+    if ((params.matrixMode || params.useMatrix) && (params.mode === 'channel' || params.mode == null)) return applyMatrixChase(points, numPoints, params, time, context);
     const { mode = 'segment', steps: paramSteps, decay, speed, overlap, emptyStep, direction, useCustomOrder, customOrder, playstyle = 'loop', clock: chaseClock = 'time' } = params;
     const { assignedDacs, fps = 30, bpm = 120 } = context;
 

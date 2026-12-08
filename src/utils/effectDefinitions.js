@@ -158,6 +158,12 @@ export const effectDefinitions = [
       decay: 0.8,
       steps: 10,
       customOrder: [],
+      matrixMode: false,
+      matrixGroupCount: 1,
+      matrixBlockSize: 1,
+      matrixWingCount: 1,
+      matrixDirection: 'left_to_right',
+      matrixGroupName: '',
       enabled: true,
     },
     paramControls: [
@@ -165,6 +171,12 @@ export const effectDefinitions = [
       { id: 'playstyle', label: 'Playstyle', type: 'select', options: ['once', 'repeat'] },
       { id: 'useCustomOrder', label: 'Custom Order', type: 'checkbox', showIf: { mode: 'channel' } },
       { id: 'delayDirection', label: 'Direction', type: 'select', options: ['center_to_out', 'out_to_center', 'left_to_right', 'right_to_left'], showIf: { useCustomOrder: false } },
+      // MAtrix engine (Groups -> Blocks -> Wings, per group; replaces Direction in channel mode)
+      { id: 'matrixMode', label: 'MAtrix', type: 'checkbox', showIf: { mode: 'channel' } },
+      { id: 'matrixGroupCount', label: 'Groups', type: 'range', min: 1, max: 64, step: 1, showIf: { mode: 'channel', matrixMode: true } },
+      { id: 'matrixBlockSize', label: 'Blocks', type: 'range', min: 1, max: 64, step: 1, showIf: { mode: 'channel', matrixMode: true } },
+      { id: 'matrixWingCount', label: 'Wings', type: 'range', min: 1, max: 32, step: 1, showIf: { mode: 'channel', matrixMode: true } },
+      { id: 'matrixDirection', label: 'Direction', type: 'select', options: ['left_to_right', 'right_to_left', 'center_to_out', 'out_to_center'], showIf: { mode: 'channel', matrixMode: true } },
       { id: 'steps', label: 'Steps', type: 'range', min: 2, max: 20, step: 1, showIf: { mode: ['segment', 'frame'] } },
       { id: 'delayAmount', label: 'Delay Time', type: 'range', min: 0.1, max: 10, step: 0.1 },
       { id: 'decay', label: 'Decay', type: 'range', min: 0, max: 1, step: 0.01 },
@@ -187,6 +199,12 @@ export const effectDefinitions = [
       direction: 'left_to_right',
       useCustomOrder: false,
       customOrder: [],
+      matrixMode: false,
+      matrixGroupCount: 1,
+      matrixBlockSize: 1,
+      matrixWingCount: 1,
+      matrixDirection: 'left_to_right',
+      matrixGroupName: '',
       enabled: true,
     },
     paramControls: [
@@ -200,6 +218,12 @@ export const effectDefinitions = [
       { id: 'overlap', label: 'Overlap', type: 'range', min: 1, max: 4, step: 1 },
       { id: 'useCustomOrder', label: 'Custom Order', type: 'checkbox', showIf: { mode: 'channel' } },
       { id: 'direction', label: 'Direction', type: 'select', options: ['center_to_out', 'out_to_center', 'left_to_right', 'right_to_left'], showIf: { useCustomOrder: false } },
+      // MAtrix engine (Groups -> Blocks -> Wings, per group; direction is effect-only)
+      { id: 'matrixMode', label: 'MAtrix', type: 'checkbox', showIf: { mode: 'channel' } },
+      { id: 'matrixGroupCount', label: 'Groups', type: 'range', min: 1, max: 64, step: 1, showIf: { mode: 'channel', matrixMode: true } },
+      { id: 'matrixBlockSize', label: 'Blocks', type: 'range', min: 1, max: 64, step: 1, showIf: { mode: 'channel', matrixMode: true } },
+      { id: 'matrixWingCount', label: 'Wings', type: 'range', min: 1, max: 32, step: 1, showIf: { mode: 'channel', matrixMode: true } },
+      { id: 'matrixDirection', label: 'Direction', type: 'select', options: ['left_to_right', 'right_to_left', 'center_to_out', 'out_to_center'], showIf: { mode: 'channel', matrixMode: true } },
     ]
   },
   {

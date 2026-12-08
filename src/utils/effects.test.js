@@ -545,6 +545,131 @@ describe('applyChase driving clock (time / fps / bpm)', () => {
   });
 });
 
+describe('MAtrix channel-mode chase/delay', () => {
+  const dac = (channel) => ({ ip: '10.0.0.1', channel });
+  const frame1 = () => ({
+    points: new Float32Array([0, 0, 0, 255, 255, 255, 0, 0]),
+    isTypedArray: true,
+  });
+  const litIndices = (result) => {
+    const out = [];
+    for (const [dacIndex, dist] of result.points._channelDistributions.entries()) {
+      if (result.points[dist.start + 3] >= 254) out.push(dacIndex);
+    }
+    return out.sort((a, b) => a - b);
+  };
+  const matrixChase = (instanceId, params) => [{
+    id: 'chase',
+    instanceId,
+    params: {
+      mode: 'channel', matrixMode: true, emptyStep: false, decay: 0, speed: 1,
+      overlap: 1, clock: 'time', matrixDirection: 'left_to_right', ...params,
+    },
+  }];
+
+  it('wings=2 pairs mirrored channels: ch1+ch16 first, ch8+ch9 last', () => {
+    const assignedDacs = Array.from({ length: 16 }, (_, i) => dac(i + 1));
+    const at = (chaseTime) => litIndices(applyEffects(
+      frame1(),
+      matrixChase('mx-wings', { matrixGroupCount: 1, matrixBlockSize: 1, matrixWingCount: 2 }),
+      { assignedDacs, chaseTime, time: 0, effectStates: new Map() },
+    ));
+    expect(at(0)).toEqual([0, 15]);
+    expect(at(1)).toEqual([1, 14]);
+    expect(at(7)).toEqual([7, 8]);
+  });
+
+  it('saved group supplies output order only; effect sliders win over saved GBW', () => {
+    const previousStorage = globalThis.localStorage;
+    globalThis.localStorage = {
+      getItem: (key) => (key === 'truelazer.matrix.groups'
+        ? JSON.stringify([{
+          name: 'Rev',
+          outputs: ['10.0.0.1:2', '10.0.0.1:1', '10.0.0.1:4', '10.0.0.1:3'],
+          groupCount: 1, blockSize: 1, wingCount: 1,
+        }])
+        : null),
+      setItem: () => {},
+    };
+    try {
+      const assignedDacs = [dac(1), dac(2), dac(3), dac(4)];
+      const at = (chaseTime) => litIndices(applyEffects(
+        frame1(),
+        // Slider says Wings=2 even though the saved group stored Wings=1;
+        // the saved order [ch2,ch1,ch4,ch3] maps physical DACs to matrix
+        // positions, so step 0 lands on ch2+ch3 (physical indices 1,2).
+        matrixChase('mx-saved', { matrixGroupName: 'Rev', matrixGroupCount: 1, matrixBlockSize: 1, matrixWingCount: 2 }),
+        { assignedDacs, chaseTime, time: 0, effectStates: new Map() },
+      ));
+      expect(at(0)).toEqual([1, 2]);
+      expect(at(1)).toEqual([0, 3]);
+    } finally {
+      if (previousStorage === undefined) delete globalThis.localStorage;
+      else globalThis.localStorage = previousStorage;
+    }
+  });
+
+  it('modulates existing per-DAC slices in place under wings pairing', () => {
+    // A channel-mode Delay ahead of the Chase in the same effect stack
+    // produces one distinct slice per DAC (echo markers 0.4/0.3/0.2/0.1);
+    // the matrix Chase must dim those slices by wing step without moving
+    // content between physical outputs or duplicating slices.
+    const effectStates = new Map();
+    const assignedDacs = [dac(1), dac(2), dac(3), dac(4)];
+    const context = { effectStates, assignedDacs, chaseTime: 0, time: 0 };
+    const delayOnly = [{
+      id: 'delay', instanceId: 'mx-pre-delay',
+      params: { mode: 'channel', delayAmount: 1 / 30, decay: 1, delayDirection: 'left_to_right' },
+    }];
+    const marker = (x) => ({ points: new Float32Array([x, 0, 0, 255, 255, 255, 0, 0]), isTypedArray: true });
+
+    applyEffects(marker(0.1), delayOnly, context);
+    applyEffects(marker(0.2), delayOnly, context);
+    applyEffects(marker(0.3), delayOnly, context);
+    const result = applyEffects(marker(0.4), [
+      ...delayOnly,
+      ...matrixChase('mx-slices', { matrixGroupCount: 1, matrixBlockSize: 1, matrixWingCount: 2 }),
+    ], context);
+
+    const dists = result.points._channelDistributions;
+    expect(result.points.length / 8).toBe(4); // one 1-point slice per DAC, no duplication
+    expect(litIndices(result)).toEqual([0, 3]);
+    expect(dists.size).toBe(4);
+    // Content stays with its physical DAC (dac4 still shows its oldest
+    // echo); only the chase dimmer is distributed by the matrix.
+    expect(result.points[dists.get(0).start]).toBeCloseTo(0.4);
+    expect(result.points[dists.get(3).start]).toBeCloseTo(0.1);
+    expect(result.points[dists.get(1).start]).toBeCloseTo(0.3);
+    expect(result.points[dists.get(1).start + 6]).toBe(1);
+  });
+
+  it('delay channel mode shares echo timing across wing partners', () => {
+    const effectStates = new Map();
+    const effects = [{
+      id: 'delay',
+      instanceId: 'd-matrix',
+      params: {
+        mode: 'channel', matrixMode: true, delayAmount: 1 / 30, decay: 1,
+        matrixGroupCount: 1, matrixBlockSize: 1, matrixWingCount: 2, matrixDirection: 'left_to_right',
+      },
+    }];
+    const context = { effectStates, assignedDacs: [dac(1), dac(2), dac(3), dac(4)] };
+    const marker = (x) => ({ points: new Float32Array([x, 0, 0, 255, 255, 255, 0, 0]), isTypedArray: true });
+
+    applyEffects(marker(0.1), effects, context);
+    applyEffects(marker(0.2), effects, context);
+    const result = applyEffects(marker(0.3), effects, context);
+    const dists = result.points._channelDistributions;
+
+    // Wings=2 steps are [0,1,1,0]: DACs 1+4 show the current frame,
+    // DACs 2+3 show the previous frame's echo.
+    expect(result.points[dists.get(0).start]).toBeCloseTo(0.3);
+    expect(result.points[dists.get(3).start]).toBeCloseTo(0.3);
+    expect(result.points[dists.get(1).start]).toBeCloseTo(0.2);
+    expect(result.points[dists.get(2).start]).toBeCloseTo(0.2);
+  });
+});
+
 describe('applyDelay channel mode regression', () => {
   const mockFrame = (points) => ({
     points: new Float32Array(points.flatMap(p => [p.x, p.y, 0, 255, 255, 255, 0, 0])),

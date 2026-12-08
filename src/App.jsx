@@ -3540,15 +3540,18 @@ const djJitterProbe = useRef({ samples: [], lastP: 0, lastF: 0, broken: false })
                             // only controls the extras: dwell, anchors, corner
                             // handling, padding and trimming.
                             try {
-                                const resampledPts = resampleFrameToStep(modifiedFrame.points, {
-                                    maxStep: Number(optimizationMaxDistRef.current) > 0
-                                        ? Number(optimizationMaxDistRef.current)
-                                        : DEFAULT_MAX_STEP,
-                                    maxPoints: budgetPoints,
-                                });
-                                if (resampledPts && resampledPts.length > 0) {
-                                    modifiedFrame.points = resampledPts;
-                                    modifiedFrame.isTypedArray = true;
+                                const hasChannelDistributions = !!(modifiedFrame.points && modifiedFrame.points._channelDistributions && modifiedFrame.points._channelDistributions.size > 0);
+                                if (!hasChannelDistributions) {
+                                    const resampledPts = resampleFrameToStep(modifiedFrame.points, {
+                                        maxStep: Number(optimizationMaxDistRef.current) > 0
+                                            ? Number(optimizationMaxDistRef.current)
+                                            : DEFAULT_MAX_STEP,
+                                        maxPoints: budgetPoints,
+                                    });
+                                    if (resampledPts && resampledPts.length > 0) {
+                                        modifiedFrame.points = resampledPts;
+                                        modifiedFrame.isTypedArray = true;
+                                    }
                                 }
                             } catch (e) {
                                 // Never let a resampling fault silence a live output.

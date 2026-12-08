@@ -4114,7 +4114,9 @@ input[type="checkbox"].tl-checkbox:after {
   background: transparent;
 }
 
-.timeline-auto-clip.custom-color { border-color: currentColor; }
+.timeline-auto-clip.custom-color {
+  border-color: currentColor;
+}
 
 .timeline-auto-scale {
   position: absolute;
@@ -4123,20 +4125,33 @@ input[type="checkbox"].tl-checkbox:after {
   pointer-events: none;
   z-index: 1;
 }
+
 .timeline-auto-scale-tick {
   position: absolute;
   left: 2px;
   font-size: 7px;
   line-height: 7px;
-  color: rgba(255,255,255,0.45);
-  background: rgba(0,0,0,0.25);
+  color: rgba(255, 255, 255, 0.45);
+  background: rgba(0, 0, 0, 0.25);
   padding: 0 1px;
   border-radius: 2px;
 }
-.timeline-auto-scale-tick.top { transform: translateY(-100%); }
-.timeline-auto-scale-tick.bottom { transform: translateY(0); }
-.timeline-auto-scale-tick.mid { transform: translateY(-50%); }
-.timeline-auto-header-buttons { flex-shrink: 0; }
+
+.timeline-auto-scale-tick.top {
+  transform: translateY(-100%);
+}
+
+.timeline-auto-scale-tick.bottom {
+  transform: translateY(0);
+}
+
+.timeline-auto-scale-tick.mid {
+  transform: translateY(-50%);
+}
+
+.timeline-auto-header-buttons {
+  flex-shrink: 0;
+}
 
 .timeline-auto-clip.selected {
   border-color: var(--theme-color);
@@ -4763,19 +4778,120 @@ input[type="checkbox"].tl-checkbox:after {
    Timeline Window  (added by TrueLazer timeline feature)
    ============================================================ */
 /* MAtrix output layout */
-.output-settings-body.matrix-layout-mode { display: block; }
-.output-settings-body.matrix-layout-mode > :not(.output-matrix-layout) { display: none; }
-.output-matrix-layout { padding: 10px; }
-.output-matrix-toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; font-size: 11px; }
-.output-matrix-toolbar input { width: 54px; }
-.output-matrix-grid { border: 1px solid #444; border-radius: 6px; overflow: hidden; background-color: #111; background-image: linear-gradient(rgba(255,255,255,0.04) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,0.04) 1px, transparent 1px); }
-.output-matrix-node { position: absolute; transform: translate(-50%, -50%); width: 92px; min-height: 32px; background: #333; color: #fff; border: 1px solid #555; border-radius: 4px; padding: 3px; cursor: grab; z-index: 2; font-size: 9px; }
-.output-matrix-node.selected { border-color: var(--theme-color); box-shadow: 0 0 8px rgba(255,255,255,0.2); }
-.output-matrix-node.active { outline: 1px solid #fff; }
-.output-matrix-order { position: absolute; top: -6px; left: -6px; background: var(--theme-color); color: #000; border-radius: 50%; width: 14px; height: 14px; line-height: 14px; }
-.output-matrix-name { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.output-matrix-sub { display: block; color: #888; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.output-matrix-save { display: flex; gap: 6px; margin-top: 8px; }
-.output-matrix-save input { flex: 1; }
-.output-matrix-groups { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 8px; }
-.output-matrix-preview { color: #888; font-size: 11px; margin-top: 8px; }
+.output-settings-body.matrix-layout-mode {
+  display: block;
+}
+
+.output-settings-body.matrix-layout-mode> :not(.output-matrix-layout) {
+  display: none;
+}
+
+.output-matrix-layout {
+  padding: 10px;
+  justify-self: center;
+}
+
+.output-matrix-toolbar {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-bottom: 8px;
+  font-size: 11px;
+}
+
+.output-matrix-toolbar input {
+  width: 54px;
+}
+
+.output-matrix-grid {
+  border: 1px solid #444;
+  border-radius: 6px;
+  overflow: hidden;
+  background-color: #111;
+  background-image: linear-gradient(rgba(255, 255, 255, 0.04) 1px, transparent 1px), linear-gradient(90deg, rgba(255, 255, 255, 0.04) 1px, transparent 1px);
+}
+
+.output-matrix-node {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  width: 92px;
+  min-height: 32px;
+  background: #333;
+  color: #fff;
+  border: 1px solid #555;
+  border-radius: 4px;
+  padding: 3px;
+  cursor: grab;
+  z-index: 2;
+  font-size: 9px;
+}
+
+.output-matrix-node.selected {
+  border-color: var(--theme-color);
+  box-shadow: 0 0 8px rgba(255, 255, 255, 0.2);
+}
+
+.output-matrix-node.active {
+  outline: 1px solid #fff;
+}
+
+.output-matrix-order {
+  position: absolute;
+  top: -6px;
+  left: -6px;
+  background: var(--theme-color);
+  color: #000;
+  border-radius: 50%;
+  width: 14px;
+  height: 14px;
+  line-height: 14px;
+}
+
+.output-matrix-name {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.output-matrix-sub {
+  display: block;
+  color: #888;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.output-matrix-save {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.output-matrix-save input {
+  flex: 1;
+}
+
+.output-matrix-groups {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.output-matrix-preview {
+  color: #888;
+  font-size: 11px;
+  margin-top: 8px;
+}
+
+/* MAtrix visual feedback */
+.output-matrix-overlay { position: absolute; inset: 0; pointer-events: none; z-index: 4; overflow: visible; }
+.output-matrix-overlay rect { vector-effect: non-scaling-stroke; }
+.output-matrix-group-box rect { fill: none; stroke: #4de1ff; stroke-width: 1.4; stroke-dasharray: 5 3; opacity: .85; }
+.output-matrix-group-box text { fill: #4de1ff; font-size: 11px; font-weight: 700; paint-order: stroke; stroke: #111; stroke-width: 3px; }
+.output-matrix-block-box rect { fill: rgba(255,255,255,.03); stroke: #ffd166; stroke-width: 1.2; stroke-dasharray: 3 2; }
+.output-matrix-block-box text { fill: #ffd166; font-size: 9px; paint-order: stroke; stroke: #111; stroke-width: 3px; }
+.output-matrix-wing line { stroke: #4de1ff; stroke-width: 1.5; opacity: .9; }
+.output-matrix-wing text { fill: #4de1ff; font-size: 10px; font-weight: 700; paint-order: stroke; stroke: #111; stroke-width: 3px; }
