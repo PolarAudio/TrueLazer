@@ -1171,6 +1171,60 @@ describe('MAtrix phase distribution on animated effects (Phase 2)', () => {
     expect(result.points.length / 8).toBe(8);
     expect(result.points._channelDistributions.size).toBe(4);
   });
+
+  it('phase size scales the spread across channels', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 1 }]);
+    const result = applyEffects(frame, [{
+      id: 'rotate', instanceId: 'mx-rot-size',
+      params: { angle: 0, speed: 0, direction: 'CW', ...matrixParams, matrixPhaseSize: 0.5 },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    // Wings=2 step fractions [0,.5,.5,0] halved by Phase Size -> rotations
+    // [0, 90, 90, 0] degrees instead of [0, 180, 180, 0].
+    expect(result.points[sliceStart(result, 1)]).toBeCloseTo(0);
+    expect(result.points[sliceStart(result, 1) + 1]).toBeCloseTo(1);
+    expect(result.points[sliceStart(result, 0)]).toBeCloseTo(1);
+  });
+
+  it('low/high limit the phase range instead of spreading the full cycle', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 1 }]);
+    const result = applyEffects(frame, [{
+      id: 'rotate', instanceId: 'mx-rot-range',
+      params: { angle: 0, speed: 0, direction: 'CW', ...matrixParams, matrixLow: 0, matrixHigh: 0.25 },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    // Step fraction .5 mapped into [0, .25] -> offset .125 cycles = 45 degrees.
+    expect(result.points[sliceStart(result, 1)]).toBeCloseTo(Math.SQRT1_2);
+    expect(result.points[sliceStart(result, 1) + 1]).toBeCloseTo(Math.SQRT1_2);
+    expect(result.points[sliceStart(result, 0)]).toBeCloseTo(1);
+  });
+
+  it('phase adds a base offset to every slice', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 1 }]);
+    const result = applyEffects(frame, [{
+      id: 'rotate', instanceId: 'mx-rot-phase',
+      params: { angle: 0, speed: 0, direction: 'CW', ...matrixParams, matrixPhase: 0.25, matrixPhaseSize: 0 },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    // Size 0 collapses the spread; the .25 base phase rotates every slice 90 degrees.
+    for (let i = 0; i < 4; i++) {
+      expect(result.points[sliceStart(result, i)]).toBeCloseTo(0);
+      expect(result.points[sliceStart(result, i) + 1]).toBeCloseTo(1);
+    }
+  });
+
+  it('high limits the rainbow spread across channels', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 0 }]);
+    const result = applyEffects(frame, [{
+      id: 'color', instanceId: 'mx-color-range',
+      params: { mode: 'rainbow', rainbowSpread: 1, cycleSpeed: 0, rainbowOffset: 0, ...matrixParams, matrixWingCount: 1, matrixHigh: 0.25 },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    const rgb = (i) => [3, 4, 5].map((o) => result.points[sliceStart(result, i) + o]);
+    expect(rgb(0)).toEqual([255, 0, 0]);
+    // DAC4 step fraction .75 mapped into [0,.25] -> hue offset .1875 (sector 1).
+    expect(rgb(3)).toEqual([223, 255, 0]);
+  });
 });
 
 describe('applyWarp (gravitational)', () => {

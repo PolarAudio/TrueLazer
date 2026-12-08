@@ -367,11 +367,26 @@ export function applyEffects(frame, effects, context = {}) {
                     wingCount: resolvedParams.matrixWingCount ?? 1,
                     direction: resolvedParams.matrixDirection ?? 'left_to_right',
                 });
+                // Spread shaping: offset = Phase + Low + (High-Low) * stepFraction
+                // * PhaseSize (all cycle fractions, defaults 0/0/1/1 = full
+                // spread). Phase Size scales how much of the cycle the group
+                // progression covers; Low/High limit the phase range it maps
+                // into — e.g. High=0.25 keeps a rainbow spread across channels
+                // inside one quarter of the spectrum instead of the full cycle.
+                const clamp01 = (v, fallback) => {
+                    const n = Number(v);
+                    return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : fallback;
+                };
+                const mPhase = clamp01(resolvedParams.matrixPhase, 0);
+                const mSize = clamp01(resolvedParams.matrixPhaseSize, 1);
+                const mLow = clamp01(resolvedParams.matrixLow, 0);
+                const mHigh = Math.max(mLow, clamp01(resolvedParams.matrixHigh, 1));
                 matrixPhaseFor = (physicalIndex) => {
                     const mapped = selection.matrixIndexByPhysical[physicalIndex];
                     const pos = Number.isFinite(mapped) ? mapped : physicalIndex;
                     const cycle = Math.max(1, info.groupCounts[info.groupIds[pos] || 0] || 1);
-                    return ((info.steps[pos] || 0) % cycle) / cycle;
+                    const stepFraction = ((info.steps[pos] || 0) % cycle) / cycle;
+                    return mPhase + mLow + (mHigh - mLow) * stepFraction * mSize;
                 };
             }
         }

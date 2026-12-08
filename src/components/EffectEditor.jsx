@@ -503,6 +503,10 @@ const ColorEffectEditor = ({ effect, onParamChange, syncSettings, onSetParamSync
                     {renderParam('matrixBlockSize')}
                     {renderParam('matrixWingCount')}
                     {renderParam('matrixDirection')}
+                    {renderParam('matrixPhase')}
+                    {renderParam('matrixPhaseSize')}
+                    {renderParam('matrixLow')}
+                    {renderParam('matrixHigh')}
                 </>
             )}
         </div>
