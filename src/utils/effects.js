@@ -22,6 +22,12 @@ export const MAX_EFFECT_POINTS = 16000;
 // would exceed this budget. Overridable per-call via context.framePointBudget.
 export const DEFAULT_FRAME_POINT_BUDGET = 1000;
 
+// Animated effects that can consume a MAtrix phase offset per DAC slice
+// (Phase 2). When matrixMode is on, the frame is spread to one slice per
+// assigned DAC and each slice's animation phase is shifted by its matrix
+// step fraction, so paired wings (e.g. ch1+ch16) share phase.
+const MATRIX_PHASE_EFFECTS = new Set(['rotate', 'wave', 'noise', 'color', 'move', 'strobe']);
+
 // X/Y axis pairs that stay in lockstep when the effect's `linkXY` flag is on:
 // animating one axis also mirrors its resolved value onto the partner (unless
 // the partner has its own speed-sync setting).
@@ -226,6 +232,22 @@ function reduceChannelDistributedPoints(points, maxPointsPerSlice) {
     return result;
 }
 
+// Spread a single logical frame into one identical slice per DAC, keyed by
+// physical DAC index — the same layout channel Delay/Chase emit, so the DAC
+// send path and downstream slice-aware effects treat it uniformly.
+function distributePointsPerDac(points, numPoints, dacCount) {
+    const sliceLen = numPoints * 8;
+    const buffer = new Float32Array(sliceLen * dacCount);
+    const distributions = new Map();
+    for (let i = 0; i < dacCount; i++) {
+        const start = i * sliceLen;
+        buffer.set(points.subarray(0, sliceLen), start);
+        distributions.set(i, { start, length: sliceLen });
+    }
+    buffer._channelDistributions = distributions;
+    return buffer;
+}
+
 // Global processing buffer and utilities for performance
 let globalProcessingBuffer = new Float32Array(1024 * 8);
 let globalBufferResizeCount = 0;
@@ -319,6 +341,42 @@ export function applyEffects(frame, effects, context = {}) {
             }
         }
 
+        // MAtrix phase distribution (Phase 2): animated effects with
+        // matrixMode on spread the frame to one slice per assigned DAC
+        // (once — later effects reuse the distribution) and shift each
+        // slice's animation phase by its matrix step fraction
+        // (step / group cycle length). The base progression still follows
+        // the clip/effect clock carried in context (fps/bpm/clipDuration
+        // and each effect's own time base); the matrix offset is a
+        // fraction of the effect's own cycle, so wings pairing in the
+        // step map means paired outputs share phase at every instant.
+        // Previews keep the single-frame shape (phase 0), like channel
+        // Delay previews show the undistributed source.
+        let matrixPhaseFor = null;
+        if (MATRIX_PHASE_EFFECTS.has(effect.id) && (resolvedParams.matrixMode || resolvedParams.useMatrix) && !context.forPreview) {
+            const assigned = context.assignedDacs;
+            if (Array.isArray(assigned) && assigned.length > 0) {
+                if (!(activePoints._channelDistributions && activePoints._channelDistributions.size > 0)) {
+                    activePoints = distributePointsPerDac(activePoints, currentNumPoints, assigned.length);
+                    currentNumPoints = activePoints.length / 8;
+                }
+                const selection = resolveMatrixGroupSelection(assigned, resolvedParams);
+                const info = matrixChannelSteps(assigned.length, {
+                    groupCount: resolvedParams.matrixGroupCount ?? 1,
+                    blockSize: resolvedParams.matrixBlockSize ?? 1,
+                    wingCount: resolvedParams.matrixWingCount ?? 1,
+                    direction: resolvedParams.matrixDirection ?? 'left_to_right',
+                });
+                matrixPhaseFor = (physicalIndex) => {
+                    const mapped = selection.matrixIndexByPhysical[physicalIndex];
+                    const pos = Number.isFinite(mapped) ? mapped : physicalIndex;
+                    const cycle = Math.max(1, info.groupCounts[info.groupIds[pos] || 0] || 1);
+                    return ((info.steps[pos] || 0) % cycle) / cycle;
+                };
+            }
+        }
+        const phaseArg = (dacIndex) => (matrixPhaseFor ? matrixPhaseFor(dacIndex) : 0);
+
         // Slice-local dispatch for in-place effects: when the buffer is
         // per-channel distributed, each slice is a logical frame again.
         // Subarray views share memory with the parent buffer, so handlers
@@ -330,33 +388,33 @@ export function applyEffects(frame, effects, context = {}) {
         const runInPlace = (fn) => {
             const dists = activePoints._channelDistributions;
             if (dists && dists.size > 0) {
-                for (const dist of dists.values()) {
+                for (const [dacIndex, dist] of dists.entries()) {
                     const start = Math.max(0, dist.start);
                     const end = Math.min(dist.start + dist.length, activePoints.length);
                     if (end <= start) continue;
-                    fn(activePoints.subarray(start, end), (end - start) / 8);
+                    fn(activePoints.subarray(start, end), (end - start) / 8, dacIndex);
                 }
             } else {
-                fn(activePoints, currentNumPoints);
+                fn(activePoints, currentNumPoints, 0);
             }
         };
 
         // Dispatch to appropriate handler
         switch (effect.id) {
             // --- Existing effects ---
-            case 'rotate': runInPlace((pts, n) => applyRotate(pts, n, resolvedParams, effectiveProgress, time, effectStates, effect.instanceId)); break;
+            case 'rotate': runInPlace((pts, n, dacIndex) => applyRotate(pts, n, resolvedParams, effectiveProgress, time, effectStates, effect.instanceId, phaseArg(dacIndex))); break;
             case 'scale': runInPlace((pts, n) => applyScale(pts, n, resolvedParams)); break;
             case 'translate': runInPlace((pts, n) => applyTranslate(pts, n, resolvedParams)); break;
-            case 'color': runInPlace((pts, n) => applyColor(pts, n, resolvedParams, time)); break;
-            case 'wave': runInPlace((pts, n) => applyWave(pts, n, resolvedParams, time, effectStates, effect.instanceId)); break;
+            case 'color': runInPlace((pts, n, dacIndex) => applyColor(pts, n, resolvedParams, time, phaseArg(dacIndex))); break;
+            case 'wave': runInPlace((pts, n, dacIndex) => applyWave(pts, n, resolvedParams, time, effectStates, effect.instanceId, phaseArg(dacIndex))); break;
             case 'blanking': runInPlace((pts, n) => applyBlanking(pts, n, resolvedParams)); break;
-            case 'strobe': runInPlace((pts, n) => applyStrobe(pts, n, resolvedParams, time)); break;
+            case 'strobe': runInPlace((pts, n, dacIndex) => applyStrobe(pts, n, resolvedParams, time, phaseArg(dacIndex))); break;
             case 'mirror':
                 activePoints = applyMirror(activePoints, currentNumPoints, resolvedParams);
                 currentNumPoints = activePoints.length / 8;
                 break;
             case 'warp': runInPlace((pts, n) => applyWarp(pts, n, resolvedParams)); break;
-            case 'move': runInPlace((pts, n) => applyMove(pts, n, resolvedParams, time)); break;
+            case 'move': runInPlace((pts, n, dacIndex) => applyMove(pts, n, resolvedParams, time, phaseArg(dacIndex))); break;
             case 'delay': 
                 if (effectStates && effect.instanceId) { 
                     activePoints = applyDelay(activePoints, currentNumPoints, resolvedParams, effectStates, effect.instanceId, context); 
@@ -370,7 +428,7 @@ export function applyEffects(frame, effects, context = {}) {
 
             // --- New point‑based effects ---
             case 'invert': runInPlace((pts, n) => applyInvert(pts, n, resolvedParams)); break;
-            case 'noise': runInPlace((pts, n) => applyNoise(pts, n, resolvedParams, time)); break;
+            case 'noise': runInPlace((pts, n, dacIndex) => applyNoise(pts, n, resolvedParams, time, phaseArg(dacIndex))); break;
             case 'threshold': runInPlace((pts, n) => applyThreshold(pts, n, resolvedParams)); break;
             case 'grow': runInPlace((pts, n) => applyGrow(pts, n, resolvedParams)); break;
 
@@ -434,11 +492,11 @@ function getContinuousPhase(effectStates, key, time, speed, dirMult = 1) {
     return state.phase;
 }
 
-function applyRotate(points, numPoints, params, progress, time, effectStates, instanceId) {
+function applyRotate(points, numPoints, params, progress, time, effectStates, instanceId, matrixPhase = 0) {
     const { angle, speed, direction } = params;
     const dirMult = direction === 'CCW' ? -1 : 1;
     const phaseOffset = getContinuousPhase(effectStates, instanceId ? `rotate:${instanceId}` : null, time, speed, dirMult);
-    const currentAngle = (angle * Math.PI / 180) + phaseOffset;
+    const currentAngle = (angle * Math.PI / 180) + phaseOffset + matrixPhase * Math.PI * 2;
     const sin = Math.sin(currentAngle);
     const cos = Math.cos(currentAngle);
     for (let i = 0; i < numPoints; i++) {
@@ -558,7 +616,7 @@ const PRESET_PALETTES = {
     ]
 };
 
-export function applyColor(points, numPoints, params, time = 0) {
+export function applyColor(points, numPoints, params, time = 0, matrixPhase = 0) {
     if (!points || numPoints <= 0) return;
     const {
         mode = 'solid', r = 255, g = 255, b = 255, color,
@@ -578,7 +636,7 @@ export function applyColor(points, numPoints, params, time = 0) {
 
         const colorCount = colors.length;
         const invNumPoints = paletteSpread / numPoints;
-        const baseOffset = (cycleTime * 0.5) + (rainbowOffset / 360);
+        const baseOffset = (cycleTime * 0.5) + (rainbowOffset / 360) + matrixPhase;
 
         for (let i = 0; i < numPoints; i++) {
             let normalizedPos = (i * invNumPoints + baseOffset) % 1.0;
@@ -608,7 +666,7 @@ export function applyColor(points, numPoints, params, time = 0) {
     } else if (mode === 'rainbow') {
         const palette = rainbowPalette || 'rainbow';
         const invNumPoints = rainbowSpread / numPoints;
-        const baseOffset = (cycleTime * 0.5) + (rainbowOffset / 360);
+        const baseOffset = (cycleTime * 0.5) + (rainbowOffset / 360) + matrixPhase;
 
         if (palette === 'rainbow') {
             // Direct zero-allocation HSL rainbow (S=1, L=0.5)
@@ -679,14 +737,15 @@ export function applyColor(points, numPoints, params, time = 0) {
 
         // HSV Parameters take priority for animation
         if (hue !== undefined && saturation !== undefined && brightness !== undefined) {
-            [fr, fg, fb] = hsvToRgb(hue, saturation, brightness);
+            const offsetHue = (((hue + matrixPhase) % 1) + 1) % 1;
+            [fr, fg, fb] = hsvToRgb(offsetHue, saturation, brightness);
         } else if (color) {
             const c = hexToRgb(color);
             fr = c.r; fg = c.g; fb = c.b;
         }
 
         if (cycleSpeed !== 0) {
-            let hueNorm = (cycleTime * (50 / 360)) % 1.0;
+            let hueNorm = ((cycleTime * (50 / 360)) + matrixPhase) % 1.0;
             if (hueNorm < 0) hueNorm += 1.0;
             const [cr, cg, cb] = hslToRgb(hueNorm, 1, 0.5);
             for (let i = 0; i < numPoints; i++) {
@@ -754,9 +813,9 @@ function hslToRgb(h, s, l) {
     ];
 }
 
-function applyWave(points, numPoints, params, time, effectStates, instanceId) {
+function applyWave(points, numPoints, params, time, effectStates, instanceId, matrixPhase = 0) {
     const { amplitude, frequency, speed, direction } = params;
-    const timeShift = getContinuousPhase(effectStates, instanceId ? `wave:${instanceId}` : null, time, speed);
+    const timeShift = getContinuousPhase(effectStates, instanceId ? `wave:${instanceId}` : null, time, speed) + matrixPhase * Math.PI * 2;
     for (let i = 0; i < numPoints; i++) {
         const offset = i * 8;
         if (direction === 'x') {
@@ -807,9 +866,11 @@ export function applyBlanking(points, numPoints, params) {
     }
 }
 
-function applyStrobe(points, numPoints, params, time) {
+function applyStrobe(points, numPoints, params, time, matrixPhase = 0) {
     const { strobeSpeed, strobeAmount } = params;
-    const cyclePosition = (time % strobeSpeed) / strobeSpeed;
+    const cyclePosition = strobeSpeed > 0
+        ? (((time % strobeSpeed) / strobeSpeed) + matrixPhase) % 1
+        : (time % strobeSpeed) / strobeSpeed;
     if (cyclePosition < strobeAmount) {
         for (let i = 0; i < numPoints; i++) {
             points[i * 8 + 6] = 1;
@@ -1093,11 +1154,13 @@ function applyWarp(points, numPoints, params) {
     return points;
 }
 
-function applyMove(points, numPoints, params, time) {
+function applyMove(points, numPoints, params, time, matrixPhase = 0) {
     const { speedX, speedY, sizeX = 1.0, sizeY = 1.0 } = params;
     const t = time * 0.001;
-    const offsetX = t * speedX;
-    const offsetY = t * speedY;
+    // One full bounce cycle spans 4*size of travel, so a matrix phase
+    // fraction shifts the bounce by that fraction of its cycle per axis.
+    const offsetX = t * speedX + matrixPhase * 4 * sizeX;
+    const offsetY = t * speedY + matrixPhase * 4 * sizeY;
     // Bounce the shape within [-sizeX, sizeX] x [-sizeY, sizeY] using a reflex
     // triangle wave (cycle period 4*size, wrapping at twice the size).
     const fold = (v, size) => {
@@ -1147,9 +1210,9 @@ function applyInvert(points, numPoints, params) {
     return points;
 }
 
-function applyNoise(points, numPoints, params, time) {
+function applyNoise(points, numPoints, params, time, matrixPhase = 0) {
     const { amplitude = 0.05, scale = 5, speed = 1, seed = 0 } = params;
-    const t = time * 0.001 * speed;
+    const t = time * 0.001 * speed + matrixPhase * Math.PI * 2;
     
     // Simple but stable pseudo-noise based on coordinates
     const getNoise = (nx, ny, nt) => {

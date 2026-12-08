@@ -281,6 +281,47 @@ const CustomOrderEditor = ({ customOrder = [], assignedDacs = [], dacSettings = 
     );
 };
 
+function readMatrixGroups() { try { return JSON.parse(localStorage.getItem('truelazer.matrix.groups') || '[]') || []; } catch { return []; } }
+
+// Saved MAtrix group picker shared by Chase/Delay and the Phase-2 animated
+// effects. Picking a group loads its saved GBW into the effect's sliders
+// once (via onPick); afterwards the sliders own the values.
+const MatrixGroupOrderSelect = ({ value, onPick }) => {
+    const [groups, setGroups] = useState(readMatrixGroups);
+    useEffect(() => {
+        const refresh = () => setGroups(readMatrixGroups());
+        refresh();
+        window.addEventListener('tl-matrix-groups-changed', refresh);
+        return () => window.removeEventListener('tl-matrix-groups-changed', refresh);
+    }, []);
+    return (
+        <div className="control-group" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '10px', marginBottom: '6px' }}>
+            <label style={{ color: '#aaa' }}>Group order</label>
+            <select
+                value={value || ''}
+                onChange={(e) => {
+                    const name = e.target.value;
+                    const group = (groups || []).find((g) => g && g.name === name) || null;
+                    onPick(name, group);
+                }}
+                style={{ flex: 1, fontSize: '10px', background: '#333', border: '1px solid #555', color: 'white' }}
+            >
+                <option value="">Assigned order / unsaved</option>
+                {(groups || []).map((g) => g && g.name ? <option key={g.name} value={g.name}>{g.name}</option> : null)}
+            </select>
+        </div>
+    );
+};
+
+const syncMatrixGroupPick = (onParamChange) => (name, group) => {
+    onParamChange('matrixGroupName', name);
+    if (group) {
+        onParamChange('matrixGroupCount', group.groupCount ?? 1);
+        onParamChange('matrixBlockSize', group.blockSize ?? 1);
+        onParamChange('matrixWingCount', group.wingCount ?? 1);
+    }
+};
+
 const ColorEffectEditor = ({ effect, onParamChange, syncSettings, onSetParamSync, context, progressRef, workerId, clipDuration, bpm, getFftLevels, uiState, onUpdateUiState }) => {
     const { mode, color, paletteColors = [], paletteSize = 4 } = effect.params;
     const [activePaletteIndex, setActivePaletteIndex] = useState(0);
@@ -453,11 +494,20 @@ const ColorEffectEditor = ({ effect, onParamChange, syncSettings, onSetParamSync
                     {renderParam('rainbowPalette')}
                 </div>
             )}
+
+            {renderParam('matrixMode')}
+            {effect.params.matrixMode && (
+                <>
+                    <MatrixGroupOrderSelect value={effect.params.matrixGroupName || ''} onPick={syncMatrixGroupPick(onParamChange)} />
+                    {renderParam('matrixGroupCount')}
+                    {renderParam('matrixBlockSize')}
+                    {renderParam('matrixWingCount')}
+                    {renderParam('matrixDirection')}
+                </>
+            )}
         </div>
     );
 };
-
-const readMatrixGroups = () => { try { return JSON.parse(localStorage.getItem('truelazer.matrix.groups') || '[]') || []; } catch { return []; } };
 
 const EffectEditor = ({ effect, assignedDacs = [], dacSettings = {}, onParamChange, onRemove, syncSettings = {}, onSetParamSync, context = {}, progressRef, clipDuration, bpm, getFftLevels, uiState, onUpdateUiState, dragHandle, onRegisterPreset, currentPointCount }) => {
   const { t } = useTranslation();
@@ -474,6 +524,7 @@ const EffectEditor = ({ effect, assignedDacs = [], dacSettings = {}, onParamChan
 
   const isDelay = effect.id === 'delay';
   const isChase = effect.id === 'chase';
+  const isMatrixAnimated = ['rotate', 'wave', 'noise', 'color', 'move', 'strobe'].includes(effect.id);
   const isColor = effect.id === 'color';
   const isEnabled = effect.params.enabled !== false;
   const isChannelMode = effect.params.mode === 'channel';
@@ -593,32 +644,8 @@ const EffectEditor = ({ effect, assignedDacs = [], dacSettings = {}, onParamChan
                     />
                 )}
 
-                {(isChase || isDelay) && effect.params.mode === 'channel' && effect.params.matrixMode && (
-                    <div className="control-group" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '10px', marginBottom: '6px' }}>
-                        <label style={{ color: '#aaa' }}>Group order</label>
-                        <select
-                            value={effect.params.matrixGroupName || ''}
-                            onChange={(e) => {
-                                const name = e.target.value;
-                                onParamChange('matrixGroupName', name);
-                                // Load the saved group's GBW into the effect's own
-                                // sliders once, at pick time. From then on the
-                                // sliders own the values — the engine never
-                                // overrides them with the saved GBW per frame,
-                                // so moving a slider always changes the output.
-                                const group = (matrixGroups || []).find((g) => g && g.name === name);
-                                if (group) {
-                                    onParamChange('matrixGroupCount', group.groupCount ?? 1);
-                                    onParamChange('matrixBlockSize', group.blockSize ?? 1);
-                                    onParamChange('matrixWingCount', group.wingCount ?? 1);
-                                }
-                            }}
-                            style={{ flex: 1, fontSize: '10px', background: '#333', border: '1px solid #555', color: 'white' }}
-                        >
-                            <option value="">Assigned order / unsaved</option>
-                            {(matrixGroups || []).map((g) => g && g.name ? <option key={g.name} value={g.name}>{g.name}</option> : null)}
-                        </select>
-                    </div>
+                {effect.params.matrixMode && (((isChase || isDelay) && effect.params.mode === 'channel') || isMatrixAnimated) && (
+                    <MatrixGroupOrderSelect value={effect.params.matrixGroupName || ''} onPick={syncMatrixGroupPick(onParamChange)} />
                 )}
 
                 {effectDefinition.paramControls.map(control => {

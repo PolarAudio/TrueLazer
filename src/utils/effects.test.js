@@ -1019,6 +1019,160 @@ describe('slice-local dispatch on distributed buffers (Phase 1)', () => {
   });
 });
 
+describe('MAtrix phase distribution on animated effects (Phase 2)', () => {
+  const mockFrame = (points) => ({
+    points: new Float32Array(points.flatMap(p => [p.x, p.y, 0, 255, 255, 255, 0, 0])),
+    isTypedArray: true
+  });
+  const dacs4 = ['a', 'b', 'c', 'd'];
+  const sliceStart = (result, i) => result.points._channelDistributions.get(i).start;
+  const matrixParams = { matrixMode: true, matrixGroupCount: 1, matrixBlockSize: 1, matrixWingCount: 2, matrixDirection: 'left_to_right' };
+
+  it('rotate distributes per DAC and offsets angle by wing-paired phase', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 1 }]);
+    const result = applyEffects(frame, [{
+      id: 'rotate', instanceId: 'mx-rot',
+      params: { angle: 0, speed: 0, direction: 'CW', ...matrixParams },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    expect(result.points.length / 8).toBe(8);
+    expect(result.points._channelDistributions.size).toBe(4);
+    // Wings=2 phases [0, .5, .5, 0] -> rotations [0, 180, 180, 0] degrees.
+    const xs = [0, 1, 2, 3].map((i) => result.points[sliceStart(result, i)]);
+    expect(xs[0]).toBeCloseTo(1);
+    expect(xs[1]).toBeCloseTo(-1);
+    expect(xs[2]).toBeCloseTo(-1);
+    expect(xs[3]).toBeCloseTo(1);
+  });
+
+  it('wave shifts phase per wing pair', () => {
+    const frame = mockFrame([{ x: 0.5, y: 0 }, { x: 0, y: 0 }]);
+    const result = applyEffects(frame, [{
+      id: 'wave', instanceId: 'mx-wave',
+      params: { amplitude: 0.1, frequency: Math.PI, speed: 0, direction: 'x', ...matrixParams },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    const ys = [0, 1, 2, 3].map((i) => result.points[sliceStart(result, i) + 1]);
+    expect(ys[0]).toBeCloseTo(0.1);
+    expect(ys[1]).toBeCloseTo(-0.1);
+    expect(ys[2]).toBeCloseTo(-0.1);
+    expect(ys[3]).toBeCloseTo(0.1);
+  });
+
+  it('noise shifts its time phase per step', () => {
+    const frame = mockFrame([{ x: 0, y: 0 }, { x: 0, y: 0 }]);
+    const result = applyEffects(frame, [{
+      id: 'noise', instanceId: 'mx-noise',
+      params: { amplitude: 0.1, scale: 10, speed: 0, seed: 0, ...matrixParams, matrixWingCount: 1 },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    // Wings=1 phases [0, .25, .5, .75]; DAC1 t = PI/2 -> x displacement ~0.0448.
+    expect(result.points[sliceStart(result, 0)]).toBeCloseTo(0);
+    expect(Math.abs(result.points[sliceStart(result, 1)] - 0.0448)).toBeLessThan(0.002);
+  });
+
+  it('rainbow color offsets hue per DAC slice', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 0 }]);
+    const result = applyEffects(frame, [{
+      id: 'color', instanceId: 'mx-color',
+      params: { mode: 'rainbow', rainbowSpread: 1, cycleSpeed: 0, rainbowOffset: 0, ...matrixParams, matrixWingCount: 1 },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    expect(result.points.length / 8).toBe(8);
+    const rgb = (i) => [3, 4, 5].map((o) => result.points[sliceStart(result, i) + o]);
+    expect(rgb(0)).toEqual([255, 0, 0]);
+    expect(rgb(2)).toEqual([0, 255, 255]);
+  });
+
+  it('strobe travels across wing pairs', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 0 }]);
+    const result = applyEffects(frame, [{
+      id: 'strobe', instanceId: 'mx-strobe',
+      params: { strobeSpeed: 100, strobeAmount: 0.5, ...matrixParams },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    // Phases [0, .5, .5, 0]: paired slices blank together at t=0.
+    const flags = [0, 1, 2, 3].map((i) => result.points[sliceStart(result, i) + 6]);
+    expect(flags).toEqual([1, 0, 0, 1]);
+  });
+
+  it('move bounce offsets by matrix phase', () => {
+    const frame = mockFrame([{ x: 0.2, y: 0 }, { x: 0, y: 0 }]);
+    const result = applyEffects(frame, [{
+      id: 'move', instanceId: 'mx-move',
+      params: { speedX: 0, speedY: 0, sizeX: 1, sizeY: 1, ...matrixParams },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    expect(result.points[sliceStart(result, 0)]).toBeCloseTo(0.2);
+    expect(result.points[sliceStart(result, 1)]).toBeCloseTo(-0.2);
+    expect(result.points[sliceStart(result, 3)]).toBeCloseTo(0.2);
+  });
+
+  it('saved group order maps phases to physical DACs (sliders still win)', () => {
+    const previousStorage = globalThis.localStorage;
+    const dacObj = (channel) => ({ ip: '10.0.0.1', channel });
+    globalThis.localStorage = {
+      getItem: (key) => (key === 'truelazer.matrix.groups'
+        ? JSON.stringify([{
+          name: 'Rev',
+          outputs: ['10.0.0.1:2', '10.0.0.1:1', '10.0.0.1:4', '10.0.0.1:3'],
+          groupCount: 1, blockSize: 1, wingCount: 1,
+        }])
+        : null),
+      setItem: () => {},
+    };
+    try {
+      const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 1 }]);
+      const result = applyEffects(frame, [{
+        id: 'rotate', instanceId: 'mx-rot-saved',
+        params: { angle: 0, speed: 0, direction: 'CW', ...matrixParams, matrixGroupName: 'Rev' },
+      }], { assignedDacs: [dacObj(1), dacObj(2), dacObj(3), dacObj(4)], time: 0, effectStates: new Map() });
+
+      // Saved order [ch2,ch1,ch4,ch3] + Wings=2 (slider wins over saved
+      // wingCount=1): phase 0 lands on physical ch2+ch3 (indices 1,2).
+      const xs = [0, 1, 2, 3].map((i) => result.points[sliceStart(result, i)]);
+      expect(xs[0]).toBeCloseTo(-1);
+      expect(xs[1]).toBeCloseTo(1);
+      expect(xs[2]).toBeCloseTo(1);
+      expect(xs[3]).toBeCloseTo(-1);
+    } finally {
+      if (previousStorage === undefined) delete globalThis.localStorage;
+      else globalThis.localStorage = previousStorage;
+    }
+  });
+
+  it('does not distribute in preview context', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 1 }]);
+    const result = applyEffects(frame, [{
+      id: 'rotate', instanceId: 'mx-rot-preview',
+      params: { angle: 0, speed: 0, direction: 'CW', ...matrixParams },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map(), forPreview: true });
+
+    expect(result.points.length / 8).toBe(2);
+    expect(result.points._channelDistributions).toBeUndefined();
+    expect(result.points[0]).toBeCloseTo(1);
+  });
+
+  it('reuses an existing distribution instead of re-spreading the buffer', () => {
+    const context = { effectStates: new Map(), assignedDacs: dacs4, chaseTime: 0, time: 0 };
+    const delayChannel = {
+      id: 'delay', instanceId: 'mx-rd',
+      params: { mode: 'channel', delayAmount: 1 / 30, decay: 1, delayDirection: 'left_to_right' },
+    };
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 0 }]);
+    let result;
+    for (let i = 0; i < 3; i++) {
+      result = applyEffects(frame, [
+        delayChannel,
+        { id: 'rotate', instanceId: 'mx-rot-reuse', params: { angle: 0, speed: 0, direction: 'CW', ...matrixParams } },
+      ], context);
+    }
+    // Delay already made 4 slices of 2 points; rotate must not multiply again.
+    expect(result.points.length / 8).toBe(8);
+    expect(result.points._channelDistributions.size).toBe(4);
+  });
+});
+
 describe('applyWarp (gravitational)', () => {
   const mockFrame = (points) => ({
     points: new Float32Array(points.flatMap(p => [p.x, p.y, 0, 255, 255, 255, 0, 0])),
