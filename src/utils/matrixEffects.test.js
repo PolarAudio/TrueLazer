@@ -1,6 +1,6 @@
 
 import { describe, it, expect } from 'vitest';
-import { contiguousGroups, applyBlocks, matrixOrder, matrixChannelSteps, matrixOutputOrder, matrixFormValue } from './matrixEffects';
+import { contiguousGroups, applyBlocks, matrixOrder, matrixChannelSteps, matrixOutputOrder, matrixStepForm, matrixFormValue } from './matrixEffects';
 
 describe('matrixEffects', () => {
   it('Groups: splits contiguously into N groups', () => {
@@ -79,6 +79,42 @@ describe('matrixChannelSteps', () => {
   });
 });
 
+
+describe('matrixStepForm', () => {
+  it('linear (default) is identity and clamps out-of-range input', () => {
+    expect(matrixStepForm('linear', 0.3)).toBeCloseTo(0.3);
+    expect(matrixStepForm('ramp_up', 0.3)).toBeCloseTo(0.3);
+    expect(matrixStepForm(undefined, 0.3)).toBeCloseTo(0.3);
+    expect(matrixStepForm('linear', -0.5)).toBe(0);
+    expect(matrixStepForm('linear', 1.5)).toBe(1);
+  });
+  it('sine eases between the ends with a mid-cycle peak', () => {
+    expect(matrixStepForm('sine', 0)).toBeCloseTo(0);
+    expect(matrixStepForm('sine', 0.25)).toBeCloseTo(0.5);
+    expect(matrixStepForm('sine', 0.5)).toBeCloseTo(1);
+    expect(matrixStepForm('sine', 1)).toBeCloseTo(0);
+  });
+  it('triangle rises linearly to mid-cycle and falls back', () => {
+    expect(matrixStepForm('triangle', 0.25)).toBeCloseTo(0.5);
+    expect(matrixStepForm('triangle', 0.5)).toBeCloseTo(1);
+    expect(matrixStepForm('triangle', 0.75)).toBeCloseTo(0.5);
+  });
+  it('ramp_down inverts the fraction', () => {
+    expect(matrixStepForm('ramp_down', 0)).toBe(1);
+    expect(matrixStepForm('ramp_down', 0.75)).toBeCloseTo(0.25);
+  });
+  it('square splits at the midpoint', () => {
+    expect(matrixStepForm('square', 0.49)).toBe(0);
+    expect(matrixStepForm('square', 0.5)).toBe(1);
+    expect(matrixStepForm('square', 0.99)).toBe(1);
+  });
+  it('bounce peaks at mid-cycle with a rounder shoulder than triangle', () => {
+    expect(matrixStepForm('bounce', 0)).toBeCloseTo(0);
+    expect(matrixStepForm('bounce', 0.25)).toBeCloseTo(Math.SQRT1_2);
+    expect(matrixStepForm('bounce', 0.5)).toBeCloseTo(1);
+    expect(matrixStepForm('bounce', 1)).toBeCloseTo(0);
+  });
+});
 
 describe('matrixFormValue', () => {
   it('applies phase/rate-side local phase, width, low/high, attack/decay safely', () => {

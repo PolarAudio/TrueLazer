@@ -169,6 +169,24 @@ export function matrixChannelSteps(numChannels = 0, options = {}) {
   return { steps, groupCounts, groupIds, blockIds, wingIds, numSteps: Math.max(1, ...groupCounts, 1) };
 }
 
+// Waveform shaping for spatial phase spread: maps a step fraction
+// (step / group cycle length, 0..1) through the selected matrix Form.
+// Output is normalized 0..1 like the input; Low/High/Phase Size remap it
+// afterwards in the engine. 'linear' (and its alias 'ramp_up') is identity.
+export function matrixStepForm(form = 'linear', fraction = 0) {
+  const x = Math.min(1, Math.max(0, Number(fraction) || 0));
+  switch (form) {
+    case 'sine': return 0.5 - 0.5 * Math.cos(2 * Math.PI * x);
+    case 'triangle': return x < 0.5 ? 2 * x : 2 - 2 * x;
+    case 'ramp_down': return 1 - x;
+    case 'square': return x < 0.5 ? 0 : 1;
+    case 'bounce': return Math.abs(Math.sin(Math.PI * x));
+    case 'linear':
+    case 'ramp_up':
+    default: return x;
+  }
+}
+
 export function matrixFormValue(form = 'chase', phase = 0, stepIndex = 0, period = 1, options = {}) {
   const low = Number.isFinite(options.low) ? options.low : 0;
   const high = Number.isFinite(options.high) ? options.high : 1;

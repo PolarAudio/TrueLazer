@@ -1225,6 +1225,65 @@ describe('MAtrix phase distribution on animated effects (Phase 2)', () => {
     // DAC4 step fraction .75 mapped into [0,.25] -> hue offset .1875 (sector 1).
     expect(rgb(3)).toEqual([223, 255, 0]);
   });
+
+  it('form sine eases the spread instead of stepping linearly', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 1 }]);
+    const result = applyEffects(frame, [{
+      id: 'rotate', instanceId: 'mx-rot-sine',
+      params: { angle: 0, speed: 0, direction: 'CW', ...matrixParams, matrixWingCount: 1, matrixForm: 'sine' },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    // Step fractions [0,.25,.5,.75] shaped by sine -> [0,.5,1,.5] cycles
+    // -> rotations [0, 180, 360, 180] degrees (linear would give 90/270).
+    const xs = [0, 1, 2, 3].map((i) => result.points[sliceStart(result, i)]);
+    expect(xs[0]).toBeCloseTo(1);
+    expect(xs[1]).toBeCloseTo(-1);
+    expect(xs[2]).toBeCloseTo(1);
+    expect(xs[3]).toBeCloseTo(-1);
+  });
+
+  it('form square snaps channels to the two extremes', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 1 }]);
+    const result = applyEffects(frame, [{
+      id: 'rotate', instanceId: 'mx-rot-square',
+      params: { angle: 0, speed: 0, direction: 'CW', ...matrixParams, matrixWingCount: 1, matrixForm: 'square', matrixHigh: 0.5 },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    // Square snaps the second half to the High extreme (0.5 cycle = 180 degrees).
+    const xs = [0, 1, 2, 3].map((i) => result.points[sliceStart(result, i)]);
+    expect(xs[0]).toBeCloseTo(1);
+    expect(xs[1]).toBeCloseTo(1);
+    expect(xs[2]).toBeCloseTo(-1);
+    expect(xs[3]).toBeCloseTo(-1);
+  });
+
+  it('form triangle peaks at mid-cycle', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 1 }]);
+    const assignedDacs8 = Array.from({ length: 8 }, (_, i) => `dac${i}`);
+    const result = applyEffects(frame, [{
+      id: 'rotate', instanceId: 'mx-rot-tri',
+      params: { angle: 0, speed: 0, direction: 'CW', ...matrixParams, matrixWingCount: 1, matrixForm: 'triangle' },
+    }], { assignedDacs: assignedDacs8, time: 0, effectStates: new Map() });
+
+    // Step 1 fraction 1/8 shaped to 1/4 cycle -> 90 degree rotation.
+    expect(result.points[sliceStart(result, 1)]).toBeCloseTo(0);
+    expect(result.points[sliceStart(result, 1) + 1]).toBeCloseTo(1);
+    // Step 4 fraction 1/2 shaped to 1 -> full cycle, back to identity.
+    expect(result.points[sliceStart(result, 4)]).toBeCloseTo(1);
+  });
+
+  it('form ramp_down reverses the spread direction', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 1 }]);
+    const result = applyEffects(frame, [{
+      id: 'rotate', instanceId: 'mx-rot-rampdown',
+      params: { angle: 0, speed: 0, direction: 'CW', ...matrixParams, matrixWingCount: 1, matrixForm: 'ramp_down' },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    // DAC2 fraction .25 shaped to .75 cycles -> 270 degrees (y = -1).
+    expect(result.points[sliceStart(result, 1) + 1]).toBeCloseTo(-1);
+    // DAC1 fraction 0 shaped to 1 -> full cycle, still +x.
+    expect(result.points[sliceStart(result, 0)]).toBeCloseTo(1);
+  });
 });
 
 describe('applyWarp (gravitational)', () => {

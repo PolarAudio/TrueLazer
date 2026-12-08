@@ -1,7 +1,7 @@
 import { effectDefinitions } from './effectDefinitions';
 import { reduceFramePoints } from './pointReducer';
 import { evaluateEnvelope, isEnvelopeEnabled, mapEnvelopeToRange, shouldUseQuantize } from './envelopeCurve';
-import { matrixChannelSteps } from './matrixEffects';
+import { matrixChannelSteps, matrixStepForm } from './matrixEffects';
 
 // Hard safety cap for the per-frame effect pipeline. Effects that multiply
 // points (mirror additive, delay/chase in frame mode) compound multiplicatively,
@@ -367,8 +367,8 @@ export function applyEffects(frame, effects, context = {}) {
                     wingCount: resolvedParams.matrixWingCount ?? 1,
                     direction: resolvedParams.matrixDirection ?? 'left_to_right',
                 });
-                // Spread shaping: offset = Phase + Low + (High-Low) * stepFraction
-                // * PhaseSize (all cycle fractions, defaults 0/0/1/1 = full
+                // Spread shaping: offset = Phase + Low + (High-Low) * Form(stepFraction)
+                // * PhaseSize (all cycle fractions, defaults 0/0/1/1 + Linear = full
                 // spread). Phase Size scales how much of the cycle the group
                 // progression covers; Low/High limit the phase range it maps
                 // into — e.g. High=0.25 keeps a rainbow spread across channels
@@ -386,7 +386,8 @@ export function applyEffects(frame, effects, context = {}) {
                     const pos = Number.isFinite(mapped) ? mapped : physicalIndex;
                     const cycle = Math.max(1, info.groupCounts[info.groupIds[pos] || 0] || 1);
                     const stepFraction = ((info.steps[pos] || 0) % cycle) / cycle;
-                    return mPhase + mLow + (mHigh - mLow) * stepFraction * mSize;
+                    const shaped = matrixStepForm(resolvedParams.matrixForm, stepFraction);
+                    return mPhase + mLow + (mHigh - mLow) * shaped * mSize;
                 };
             }
         }

@@ -10,6 +10,7 @@ const matrixDefaultParams = {
   matrixWingCount: 1,
   matrixDirection: 'left_to_right',
   matrixGroupName: '',
+  matrixForm: 'linear',
   // Spread shaping for the per-slice phase offset (fraction of the effect
   // cycle): offset = Phase + Low + (High - Low) * stepFraction * PhaseSize.
   // Defaults reproduce the full 0..1 spread across the group cycle.
@@ -25,6 +26,7 @@ const matrixParamControls = [
   { id: 'matrixBlockSize', label: 'Blocks', type: 'range', min: 1, max: 64, step: 1, showIf: { matrixMode: true } },
   { id: 'matrixWingCount', label: 'Wings', type: 'range', min: 1, max: 32, step: 1, showIf: { matrixMode: true } },
   { id: 'matrixDirection', label: 'Direction', type: 'select', options: ['left_to_right', 'right_to_left', 'center_to_out', 'out_to_center'], showIf: { matrixMode: true } },
+  { id: 'matrixForm', label: 'Form', type: 'select', options: ['linear', 'sine', 'triangle', 'ramp_down', 'square', 'bounce'], showIf: { matrixMode: true } },
   { id: 'matrixPhase', label: 'Phase', type: 'range', min: 0, max: 1, step: 0.01, showIf: { matrixMode: true } },
   { id: 'matrixPhaseSize', label: 'Phase Size', type: 'range', min: 0, max: 1, step: 0.01, showIf: { matrixMode: true } },
   { id: 'matrixLow', label: 'Low', type: 'range', min: 0, max: 1, step: 0.01, showIf: { matrixMode: true } },
