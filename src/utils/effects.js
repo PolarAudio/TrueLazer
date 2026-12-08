@@ -258,7 +258,21 @@ export function applyEffects(frame, effects, context = {}) {
     let activePoints = globalProcessingBuffer;
     if (isSourceTyped) {
         activePoints.set(sourcePoints);
+        // Float32Array.set() copies elements only — the per-channel
+        // distribution map (an expando on the source buffer) would be lost
+        // when a channel-mode frame crosses from one applyEffects pass to
+        // the next (clip -> layer -> master in App.jsx). The next channel
+        // effect would then treat the concatenated slices as a single
+        // frame and replicate the whole buffer per DAC (N^2 point blowup).
+        // Carry the map over explicitly, and clear any stale map left on
+        // the shared processing buffer by an earlier call.
+        if (sourcePoints._channelDistributions) {
+            activePoints._channelDistributions = sourcePoints._channelDistributions;
+        } else {
+            delete activePoints._channelDistributions;
+        }
     } else {
+        delete activePoints._channelDistributions;
         // Fallback copy for non-typed arrays (objects)
         for (let i = 0; i < currentNumPoints; i++) {
             const p = sourcePoints[i];
@@ -1495,6 +1509,46 @@ function applyDelay(points, numPoints, params, effectStates, instanceId, context
             const index = k * delayFrames;
             echoes.push({ points: (index < history.length) ? history[index] : null, factor: Math.pow(decay, k), index: k });
         }
+        // If the input is already per-channel distributed (e.g. a channel-mode
+        // Chase ran earlier in the stack or in a previous pass), `numPoints`
+        // is the concatenated total, not one frame. Delay each DAC's OWN
+        // slice by that DAC's step and keep the buffer shape untouched —
+        // treating the concatenation as a single frame would emit one full
+        // concatenated copy per DAC (N^2 blowup) and every DAC would show
+        // every other channel's delayed content. History entries recorded
+        // above are whole distributed buffers, so echo slices are read back
+        // at the same offsets (bounds-guarded for layout changes).
+        const sourceDists = points._channelDistributions;
+        if (sourceDists && sourceDists.size > 0) {
+            const distributedBuffer = new Float32Array(points.subarray(0, numPoints * 8));
+            for (const [dacIndex, dist] of sourceDists.entries()) {
+                const step = channelDelayMap.get(dacIndex) ?? 0;
+                const echo = echoes[step];
+                const src = echo ? echo.points : null;
+                const factor = echo ? echo.factor : 1;
+                const hasEchoSlice = !!(src && src.length >= dist.start + dist.length);
+                for (let i = 0; i < dist.length; i += 8) {
+                    const dstOff = dist.start + i;
+                    if (hasEchoSlice) {
+                        distributedBuffer[dstOff] = src[dstOff];
+                        distributedBuffer[dstOff + 1] = src[dstOff + 1];
+                        distributedBuffer[dstOff + 2] = src[dstOff + 2];
+                        distributedBuffer[dstOff + 3] = src[dstOff + 3] * factor;
+                        distributedBuffer[dstOff + 4] = src[dstOff + 4] * factor;
+                        distributedBuffer[dstOff + 5] = src[dstOff + 5] * factor;
+                        distributedBuffer[dstOff + 6] = src[dstOff + 6];
+                        distributedBuffer[dstOff + 7] = src[dstOff + 7];
+                    } else {
+                        distributedBuffer[dstOff + 3] = 0;
+                        distributedBuffer[dstOff + 4] = 0;
+                        distributedBuffer[dstOff + 5] = 0;
+                        distributedBuffer[dstOff + 6] = 1;
+                    }
+                }
+            }
+            distributedBuffer._channelDistributions = sourceDists;
+            return distributedBuffer;
+        }
         // Channel Delay changes per-DAC timing, not point count. Do NOT emit a
         // concatenated `numEchoes * numPoints` buffer here: downstream point
         // budgets would see inflated counts for left/right vs center ordering.
@@ -1728,7 +1782,9 @@ function applyMatrixChase(points, numPoints, params, time, context = {}) {
     // step in the ordered sequence; it does NOT override Chase dimmer controls.
     const sourceDists = points._channelDistributions;
     if (sourceDists && sourceDists.size > 0) {
-        const newBuffer = new Float32Array(points);
+        // Copy only the logical frame: `points` may be the shared oversized
+        // processing buffer when a distributed frame crossed applyEffects passes.
+        const newBuffer = new Float32Array(points.subarray(0, numPoints * 8));
         for (const [dacIndex, dist] of sourceDists.entries()) {
             const intensity = intensityFor(dacIndex);
             for (let i = 0; i < dist.length; i += 8) {
@@ -1860,7 +1916,9 @@ export function applyChase(points, numPoints, params, time, context = {}) {
         // other channel's echoes ("double delay" / trailing shapes within a channel).
         const sourceDists = points._channelDistributions;
         if (sourceDists && sourceDists.size > 0) {
-            const newBuffer = new Float32Array(points);
+            // Copy only the logical frame: `points` may be the shared oversized
+            // processing buffer when a distributed frame crossed applyEffects passes.
+            const newBuffer = new Float32Array(points.subarray(0, numPoints * 8));
             for (const [dacIndex, dist] of sourceDists.entries()) {
                 const stepIndex = channelStepMap.get(dacIndex) || 0;
                 const intensity = chaseStepIntensity(stepIndex, t, cycleSpan, window, decay);

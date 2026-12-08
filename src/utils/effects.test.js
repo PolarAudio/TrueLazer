@@ -846,6 +846,73 @@ describe('applyDelay channel mode regression', () => {
     // C, which was not part of the saved order, trails behind the known channels.
     expect(dists.get(2).start).toBeGreaterThan(dists.get(0).start);
   });
+
+  it('should keep point count when channel delay and chase run in separate applyEffects passes', () => {
+    // App.jsx applies clip, layer and master effects as separate
+    // applyEffects() calls. The per-channel distribution map must survive
+    // that hand-off; otherwise the next channel effect treats the
+    // concatenated slices as one frame and replicates it per DAC (N^2 blowup).
+    const effectStates = new Map();
+    const delay = { id: 'delay', instanceId: 'dx1', params: { mode: 'channel', delayAmount: 1 / 30, decay: 1.0, delayDirection: 'left_to_right' } };
+    const chase = { id: 'chase', instanceId: 'cx1', params: { mode: 'channel', steps: 2, decay: 0.8, speed: 1, overlap: 1, emptyStep: false, direction: 'left_to_right' } };
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 0 }, { x: -1, y: 0 }, { x: 0.5, y: 0 }]);
+    const context = { effectStates, assignedDacs: ['a', 'b'], progress: 0.5, time: 100, syncSettings: {} };
+
+    for (let i = 0; i < 3; i++) applyEffects(frame, [delay], context);
+    const afterDelay = applyEffects(frame, [delay], context);
+    expect(afterDelay.points.length / 8).toBe(8);
+    expect(afterDelay.points._channelDistributions.size).toBe(2);
+
+    const result = applyEffects(afterDelay, [chase], context);
+    const buf = result.points;
+    expect(buf.length / 8).toBe(8);
+    expect(buf._channelDistributions.size).toBe(2);
+    expect(buf._channelDistributions.get(0)).toEqual({ start: 0, length: 32 });
+    expect(buf._channelDistributions.get(1)).toEqual({ start: 32, length: 32 });
+    expect(buf[0 + 6]).toBe(1);   // dac0 slice blanked by chase
+    expect(buf[32 + 6]).toBe(0);  // dac1 slice stays lit
+  });
+
+  it('should keep point count when channel chase runs before channel delay in one pass', () => {
+    const effectStates = new Map();
+    const delay = { id: 'delay', instanceId: 'dx2', params: { mode: 'channel', delayAmount: 1 / 30, decay: 1.0, delayDirection: 'left_to_right' } };
+    const chase = { id: 'chase', instanceId: 'cx2', params: { mode: 'channel', decay: 0, speed: 1, overlap: 1, emptyStep: false, direction: 'left_to_right' } };
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 0 }]);
+    const context = { effectStates, assignedDacs: ['a', 'b', 'c', 'd'], chaseTime: 0, time: 0, syncSettings: {} };
+
+    let result;
+    for (let i = 0; i < 4; i++) result = applyEffects(frame, [chase, delay], context);
+
+    // 4 DACs x 2 points: chase must not be re-replicated by the delay.
+    expect(result.points.length / 8).toBe(8);
+    const dists = result.points._channelDistributions;
+    expect(dists.size).toBe(4);
+    for (const dist of dists.values()) expect(dist.length).toBe(16);
+    // DAC 0 (delay step 0, chase step 0) shows the current chased slice.
+    expect(result.points[dists.get(0).start]).toBeCloseTo(1);
+    expect(result.points[dists.get(0).start + 3]).toBe(255);
+  });
+
+  it('should keep point count when channel delay follows channel chase in a separate pass', () => {
+    const effectStates = new Map();
+    const delay = { id: 'delay', instanceId: 'dx3', params: { mode: 'channel', delayAmount: 1 / 30, decay: 1.0, delayDirection: 'left_to_right' } };
+    const chase = { id: 'chase', instanceId: 'cx3', params: { mode: 'channel', decay: 0, speed: 1, overlap: 1, emptyStep: false, direction: 'left_to_right' } };
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 0 }]);
+    const context = { effectStates, assignedDacs: ['a', 'b', 'c', 'd'], chaseTime: 0, time: 0, syncSettings: {} };
+
+    const afterChase = applyEffects(frame, [chase], context);
+    expect(afterChase.points.length / 8).toBe(8);
+
+    const result = applyEffects(afterChase, [delay], context);
+    expect(result.points.length / 8).toBe(8);
+    const dists = result.points._channelDistributions;
+    expect(dists.size).toBe(4);
+    for (const dist of dists.values()) expect(dist.length).toBe(16);
+    // DAC 0 (delay step 0) shows the current slice; later DACs wait on
+    // history that was recorded in single-frame layout, so they blank.
+    expect(result.points[dists.get(0).start + 3]).toBe(255);
+    expect(result.points[dists.get(1).start + 3]).toBe(0);
+  });
 });
 
 describe('applyWarp (gravitational)', () => {
