@@ -319,22 +319,44 @@ export function applyEffects(frame, effects, context = {}) {
             }
         }
 
+        // Slice-local dispatch for in-place effects: when the buffer is
+        // per-channel distributed, each slice is a logical frame again.
+        // Subarray views share memory with the parent buffer, so handlers
+        // mutate their slice in place with zero copies, and index-based
+        // effects (rainbow/palette gradients, blanking segments) rebase
+        // per slice instead of spanning the concatenation. Continuous-phase
+        // handlers (rotate/wave/noise) are safe to call once per slice at
+        // the same timestamp: only the first call integrates dt.
+        const runInPlace = (fn) => {
+            const dists = activePoints._channelDistributions;
+            if (dists && dists.size > 0) {
+                for (const dist of dists.values()) {
+                    const start = Math.max(0, dist.start);
+                    const end = Math.min(dist.start + dist.length, activePoints.length);
+                    if (end <= start) continue;
+                    fn(activePoints.subarray(start, end), (end - start) / 8);
+                }
+            } else {
+                fn(activePoints, currentNumPoints);
+            }
+        };
+
         // Dispatch to appropriate handler
         switch (effect.id) {
             // --- Existing effects ---
-            case 'rotate': applyRotate(activePoints, currentNumPoints, resolvedParams, effectiveProgress, time, effectStates, effect.instanceId); break;
-            case 'scale': applyScale(activePoints, currentNumPoints, resolvedParams); break;
-            case 'translate': applyTranslate(activePoints, currentNumPoints, resolvedParams); break;
-            case 'color': applyColor(activePoints, currentNumPoints, resolvedParams, time); break;
-            case 'wave': applyWave(activePoints, currentNumPoints, resolvedParams, time, effectStates, effect.instanceId); break;
-            case 'blanking': applyBlanking(activePoints, currentNumPoints, resolvedParams); break;
-            case 'strobe': applyStrobe(activePoints, currentNumPoints, resolvedParams, time); break;
-            case 'mirror': 
-                activePoints = applyMirror(activePoints, currentNumPoints, resolvedParams); 
+            case 'rotate': runInPlace((pts, n) => applyRotate(pts, n, resolvedParams, effectiveProgress, time, effectStates, effect.instanceId)); break;
+            case 'scale': runInPlace((pts, n) => applyScale(pts, n, resolvedParams)); break;
+            case 'translate': runInPlace((pts, n) => applyTranslate(pts, n, resolvedParams)); break;
+            case 'color': runInPlace((pts, n) => applyColor(pts, n, resolvedParams, time)); break;
+            case 'wave': runInPlace((pts, n) => applyWave(pts, n, resolvedParams, time, effectStates, effect.instanceId)); break;
+            case 'blanking': runInPlace((pts, n) => applyBlanking(pts, n, resolvedParams)); break;
+            case 'strobe': runInPlace((pts, n) => applyStrobe(pts, n, resolvedParams, time)); break;
+            case 'mirror':
+                activePoints = applyMirror(activePoints, currentNumPoints, resolvedParams);
                 currentNumPoints = activePoints.length / 8;
                 break;
-            case 'warp': applyWarp(activePoints, currentNumPoints, resolvedParams); break;
-            case 'move': applyMove(activePoints, currentNumPoints, resolvedParams, time); break;
+            case 'warp': runInPlace((pts, n) => applyWarp(pts, n, resolvedParams)); break;
+            case 'move': runInPlace((pts, n) => applyMove(pts, n, resolvedParams, time)); break;
             case 'delay': 
                 if (effectStates && effect.instanceId) { 
                     activePoints = applyDelay(activePoints, currentNumPoints, resolvedParams, effectStates, effect.instanceId, context); 
@@ -347,10 +369,10 @@ export function applyEffects(frame, effects, context = {}) {
                 break;
 
             // --- New point‑based effects ---
-            case 'invert': applyInvert(activePoints, currentNumPoints, resolvedParams); break;
-            case 'noise': applyNoise(activePoints, currentNumPoints, resolvedParams, time); break;
-            case 'threshold': applyThreshold(activePoints, currentNumPoints, resolvedParams); break;
-            case 'grow': applyGrow(activePoints, currentNumPoints, resolvedParams); break;
+            case 'invert': runInPlace((pts, n) => applyInvert(pts, n, resolvedParams)); break;
+            case 'noise': runInPlace((pts, n) => applyNoise(pts, n, resolvedParams, time)); break;
+            case 'threshold': runInPlace((pts, n) => applyThreshold(pts, n, resolvedParams)); break;
+            case 'grow': runInPlace((pts, n) => applyGrow(pts, n, resolvedParams)); break;
 
             // ... other existing effects continued ...
             default: /* no-op */ break;
@@ -1280,80 +1302,100 @@ function applyDelay(points, numPoints, params, effectStates, instanceId, context
     history.unshift(new Float32Array(points.subarray(0, currentFrameLen)));
 
     if (mode === 'segment') {
-        // SEGMENT MODE THRESHOLD: Minimum 5 points required
-        if (numPoints < 5) {
+        const sourceDists = points._channelDistributions;
+        const hasDists = !!(sourceDists && sourceDists.size > 0);
+        // SEGMENT MODE THRESHOLD: Minimum 5 points required (per slice when distributed)
+        if (numPoints < 5 && !hasDists) {
             return points;
         }
 
         const maxHistory = delayFrames * steps + 1;
         safeTrimHistory(history, maxHistory);
         const newPoints = new Float32Array(currentFrameLen);
-        for (let i = 0; i < numPoints; i++) {
+        // Slice-local when distributed: normalized position and bridges
+        // restart per DAC slice instead of spanning the concatenation.
+        const segments = hasDists
+            ? Array.from(sourceDists.values()).map((d) => ({ start: d.start, length: d.length, numPoints: Math.floor(d.length / 8) }))
+            : [{ start: 0, length: currentFrameLen, numPoints }];
+        const stepForNorm = (norm) => {
             let step = 0;
-            const norm = i / numPoints;
             if (delayDirection === 'left_to_right') step = Math.floor(norm * steps);
             else if (delayDirection === 'right_to_left') step = Math.floor((1 - norm) * steps);
             else if (delayDirection === 'center_to_out') step = Math.floor(Math.abs(norm - 0.5) * 2 * steps);
             else if (delayDirection === 'out_to_center') step = Math.floor((1 - Math.abs(norm - 0.5) * 2) * steps);
-            step = Math.min(steps - 1, Math.max(0, step));
+            return Math.min(steps - 1, Math.max(0, step));
+        };
 
-            const idx = step * delayFrames;
-            const echo = (idx < history.length) ? history[idx] : null;
-            const factor = Math.pow(decay, step);
-            const off = i * 8;
+        for (const segment of segments) {
+            if (segment.numPoints < 5) {
+                newPoints.set(points.subarray(segment.start, segment.start + segment.length), segment.start);
+                continue;
+            }
+            for (let i = 0; i < segment.numPoints; i++) {
+                const norm = i / segment.numPoints;
+                const step = stepForNorm(norm);
 
-            if (echo && echo.length > 0) {
-                let echoOff;
-                if (echo.length === currentFrameLen) {
-                    echoOff = off;
-                } else {
-                    const echoNumPoints = echo.length / 8;
-                    let echoIdx = Math.floor(norm * echoNumPoints);
-                    if (echoIdx >= echoNumPoints) echoIdx = echoNumPoints - 1;
-                    echoOff = echoIdx * 8;
+                const idx = step * delayFrames;
+                const echo = (idx < history.length) ? history[idx] : null;
+                const factor = Math.pow(decay, step);
+                const off = segment.start + i * 8;
+
+                // Where this slice lives inside the echo buffer: same layout
+                // when history was recorded distributed, local otherwise.
+                let echoBase = null;
+                if (echo && echo.length > 0) {
+                    if (hasDists && echo.length >= segment.start + segment.length) echoBase = segment.start;
+                    else echoBase = 0;
                 }
 
-                newPoints[off] = echo[echoOff];
-                newPoints[off + 1] = echo[echoOff + 1];
-                newPoints[off + 2] = echo[echoOff + 2];
-                newPoints[off + 3] = echo[echoOff + 3] * factor;
-                newPoints[off + 4] = echo[echoOff + 4] * factor;
-                newPoints[off + 5] = echo[echoOff + 5] * factor;
-
-                // CRITICAL: Preserve blanking from current frame (e.g. Mirror bridges) 
-                // OR use the blanking from the echo frame.
-                const inputBlanked = points[off + 6] > 0.5;
-                newPoints[off + 6] = inputBlanked ? 1 : echo[echoOff + 6];
-                if (newPoints[off + 6] > 0.5) {
-                    newPoints[off + 3] = 0; newPoints[off + 4] = 0; newPoints[off + 5] = 0;
-                }
-
-                newPoints[off + 7] = echo[echoOff + 7];
-
-                // 2-POINT BLANKING BRIDGE for step transitions
-                if (i > 0) {
-                    const prevNorm = (i - 1) / numPoints;
-                    let prevStep = 0;
-                    if (delayDirection === 'left_to_right') prevStep = Math.floor(prevNorm * steps);
-                    else if (delayDirection === 'right_to_left') prevStep = Math.floor((1 - prevNorm) * steps);
-                    else if (delayDirection === 'center_to_out') prevStep = Math.floor(Math.abs(prevNorm - 0.5) * 2 * steps);
-                    else if (delayDirection === 'out_to_center') prevStep = Math.floor((1 - Math.abs(prevNorm - 0.5) * 2) * steps);
-                    prevStep = Math.min(steps - 1, Math.max(0, prevStep));
-
-                    if (prevStep !== step) {
-                        // 1. Blank the destination point
-                        newPoints[off + 6] = 1;
-                        newPoints[off + 3] = 0; newPoints[off + 4] = 0; newPoints[off + 5] = 0;
-
-                        // 2. Blank the source point (previous point)
-                        const prevOff = (i - 1) * 8;
-                        newPoints[prevOff + 6] = 1;
-                        newPoints[prevOff + 3] = 0; newPoints[prevOff + 4] = 0; newPoints[prevOff + 5] = 0;
+                if (echoBase !== null) {
+                    const echoSliceLen = echoBase === segment.start && hasDists ? segment.length : echo.length;
+                    let echoOff;
+                    if (echoSliceLen === segment.length) {
+                        echoOff = echoBase + i * 8;
+                    } else {
+                        const echoNumPoints = echoSliceLen / 8;
+                        let echoIdx = Math.floor(norm * echoNumPoints);
+                        if (echoIdx >= echoNumPoints) echoIdx = echoNumPoints - 1;
+                        echoOff = echoBase + echoIdx * 8;
                     }
+
+                    newPoints[off] = echo[echoOff];
+                    newPoints[off + 1] = echo[echoOff + 1];
+                    newPoints[off + 2] = echo[echoOff + 2];
+                    newPoints[off + 3] = echo[echoOff + 3] * factor;
+                    newPoints[off + 4] = echo[echoOff + 4] * factor;
+                    newPoints[off + 5] = echo[echoOff + 5] * factor;
+
+                    // CRITICAL: Preserve blanking from current frame (e.g. Mirror bridges)
+                    // OR use the blanking from the echo frame.
+                    const inputBlanked = points[off + 6] > 0.5;
+                    newPoints[off + 6] = inputBlanked ? 1 : echo[echoOff + 6];
+                    if (newPoints[off + 6] > 0.5) {
+                        newPoints[off + 3] = 0; newPoints[off + 4] = 0; newPoints[off + 5] = 0;
+                    }
+
+                    newPoints[off + 7] = echo[echoOff + 7];
+
+                    // 2-POINT BLANKING BRIDGE for step transitions
+                    if (i > 0) {
+                        const prevStep = stepForNorm((i - 1) / segment.numPoints);
+
+                        if (prevStep !== step) {
+                            // 1. Blank the destination point
+                            newPoints[off + 6] = 1;
+                            newPoints[off + 3] = 0; newPoints[off + 4] = 0; newPoints[off + 5] = 0;
+
+                            // 2. Blank the source point (previous point)
+                            const prevOff = segment.start + (i - 1) * 8;
+                            newPoints[prevOff + 6] = 1;
+                            newPoints[prevOff + 3] = 0; newPoints[prevOff + 4] = 0; newPoints[prevOff + 5] = 0;
+                        }
+                    }
+                } else {
+                    newPoints.set(points.subarray(off, off + 8), off);
+                    newPoints[off + 3] = 0; newPoints[off + 4] = 0; newPoints[off + 5] = 0; newPoints[off + 6] = 1;
                 }
-            } else {
-                newPoints.set(points.subarray(off, off + 8), off);
-                newPoints[off + 3] = 0; newPoints[off + 4] = 0; newPoints[off + 5] = 0; newPoints[off + 6] = 1;
             }
         }
         if (points._channelDistributions) newPoints._channelDistributions = points._channelDistributions;
@@ -1371,6 +1413,78 @@ function applyDelay(points, numPoints, params, effectStates, instanceId, context
                 points: echoPoints,
                 factor: Math.pow(decay, k)
             });
+        }
+
+        // Distributed input: run frame delay per DAC slice and rebuild the
+        // distribution map (like Mirror), instead of concatenating echoes
+        // of the whole concatenated buffer and dropping per-channel routing.
+        const frameSourceDists = points._channelDistributions;
+        if (frameSourceDists && frameSourceDists.size > 0) {
+            const distFrameBudget = Math.max(1, Math.floor((context && context.framePointBudget) || DEFAULT_FRAME_POINT_BUDGET));
+            const extractSlice = (buf, dist) => {
+                if (!buf) return null;
+                if (buf.length >= dist.start + dist.length) return buf.subarray(dist.start, dist.start + dist.length);
+                if (buf.length >= dist.length) return buf.subarray(0, dist.length);
+                return null;
+            };
+            const outBuffers = [];
+            const newDists = new Map();
+            let totalOut = 0;
+            for (const [dacIndex, dist] of frameSourceDists.entries()) {
+                const currentSlice = points.subarray(dist.start, dist.start + dist.length);
+                let sliceEchoes = echoes.map((echo) => ({
+                    points: extractSlice(echo.points, dist) || currentSlice,
+                    factor: echo.factor,
+                }));
+                const countSlicePoints = (list) => list.reduce((sum, e, k) => sum + e.points.length / 8 + (k < list.length - 1 ? 1 : 0), 0);
+                if (countSlicePoints(sliceEchoes) > distFrameBudget && sliceEchoes.length > 1) {
+                    const perEchoBudget = Math.max(1, Math.floor((distFrameBudget - (sliceEchoes.length - 1)) / sliceEchoes.length));
+                    sliceEchoes = sliceEchoes.map((e) => ({
+                        factor: e.factor,
+                        points: e.points.length / 8 > perEchoBudget ? reduceFramePoints(e.points, e.points.length / 8, perEchoBudget) : e.points,
+                    }));
+                }
+                const sliceBuf = new Float32Array(countSlicePoints(sliceEchoes) * 8);
+                let sliceOff = 0;
+                sliceEchoes.forEach((echo, k) => {
+                    const src = echo.points;
+                    const srcNumPoints = src.length / 8;
+                    for (let i = 0; i < srcNumPoints; i++) {
+                        const srcOff = i * 8;
+                        const dstOff = sliceOff + i * 8;
+                        sliceBuf[dstOff] = src[srcOff];
+                        sliceBuf[dstOff + 1] = src[srcOff + 1];
+                        sliceBuf[dstOff + 2] = src[srcOff + 2];
+                        sliceBuf[dstOff + 3] = src[srcOff + 3] * echo.factor;
+                        sliceBuf[dstOff + 4] = src[srcOff + 4] * echo.factor;
+                        sliceBuf[dstOff + 5] = src[srcOff + 5] * echo.factor;
+                        if (k > 0 && i === 0) {
+                            sliceBuf[dstOff + 6] = 1;
+                            sliceBuf[dstOff + 3] = 0; sliceBuf[dstOff + 4] = 0; sliceBuf[dstOff + 5] = 0;
+                        } else {
+                            sliceBuf[dstOff + 6] = src[srcOff + 6];
+                        }
+                        sliceBuf[dstOff + 7] = src[srcOff + 7];
+                    }
+                    sliceOff += srcNumPoints * 8;
+                    if (k < sliceEchoes.length - 1 && srcNumPoints > 0) {
+                        const lastSrcOff = (srcNumPoints - 1) * 8;
+                        sliceBuf[sliceOff] = src[lastSrcOff];
+                        sliceBuf[sliceOff + 1] = src[lastSrcOff + 1];
+                        sliceBuf[sliceOff + 2] = src[lastSrcOff + 2];
+                        sliceBuf[sliceOff + 6] = 1;
+                        sliceOff += 8;
+                    }
+                });
+                outBuffers.push(sliceBuf);
+                newDists.set(dacIndex, { start: totalOut, length: sliceBuf.length });
+                totalOut += sliceBuf.length;
+            }
+            const distResult = new Float32Array(totalOut);
+            let outPos = 0;
+            for (const buf of outBuffers) { distResult.set(buf, outPos); outPos += buf.length; }
+            distResult._channelDistributions = newDists;
+            return distResult;
         }
 
         // Calculate precise total points needed by summing all echo sizes
@@ -1458,9 +1572,9 @@ function applyDelay(points, numPoints, params, effectStates, instanceId, context
             }
         }
 
-        // NOTE: frame-mode delay concatenates per-echo copies, so input channel
-        // distributions (if any) would describe echo 0 only — drop them instead of
-        // copying stale offsets. Use channel mode for per-channel output.
+        // NOTE: frame-mode delay concatenates per-echo copies. Distributed
+        // inputs are handled per slice above (with a rebuilt map); this
+        // plain path only runs when there is no distribution to preserve.
         return newPoints;
     } else {
         const { assignedDacs } = context || {};
@@ -1839,34 +1953,42 @@ export function applyChase(points, numPoints, params, time, context = {}) {
         const overlapWidth = Number.isFinite(overlap) ? Math.max(1, overlap) : 1;
         const window = Math.max(0.5, Math.min(overlapWidth, steps / 2));
 
+        // Slice-local when distributed: steps and bridges restart per DAC
+        // slice instead of walking across the concatenation.
+        const chaseSegments = (points._channelDistributions && points._channelDistributions.size > 0)
+            ? Array.from(points._channelDistributions.values()).map((d) => ({ start: d.start, numPoints: Math.floor(d.length / 8) }))
+            : [{ start: 0, numPoints }];
+
         const newPoints = new Float32Array(numPoints * 8);
-        for (let i = 0; i < numPoints; i++) {
-            const stepIndex = chaseSegmentStep(i / numPoints, steps, direction);
-            const intensity = chaseStepIntensity(stepIndex, t, steps, window, decay);
+        for (const segment of chaseSegments) {
+            for (let i = 0; i < segment.numPoints; i++) {
+                const stepIndex = chaseSegmentStep(i / segment.numPoints, steps, direction);
+                const intensity = chaseStepIntensity(stepIndex, t, steps, window, decay);
 
-            const off = i * 8;
-            newPoints.set(points.subarray(off, off + 8), off);
+                const off = segment.start + i * 8;
+                newPoints.set(points.subarray(off, off + 8), off);
 
-            newPoints[off + 3] *= intensity; newPoints[off + 4] *= intensity; newPoints[off + 5] *= intensity;
+                newPoints[off + 3] *= intensity; newPoints[off + 4] *= intensity; newPoints[off + 5] *= intensity;
 
-            // Preserve blanking if the current point is already blanked (e.g. a
-            // Mirror bridge) and blank the fully-unlit tail of each step.
-            if (intensity < 0.05 || points[off + 6] > 0.5) {
-                newPoints[off + 6] = 1;
-                newPoints[off + 3] = 0; newPoints[off + 4] = 0; newPoints[off + 5] = 0;
-            }
-
-            // 2-POINT BLANKING BRIDGE for chase step transitions: never draw a
-            // lit line between two spatial steps that are in different states.
-            if (i > 0) {
-                const prevStepIndex = chaseSegmentStep((i - 1) / numPoints, steps, direction);
-                if (prevStepIndex !== stepIndex) {
+                // Preserve blanking if the current point is already blanked (e.g. a
+                // Mirror bridge) and blank the fully-unlit tail of each step.
+                if (intensity < 0.05 || points[off + 6] > 0.5) {
                     newPoints[off + 6] = 1;
                     newPoints[off + 3] = 0; newPoints[off + 4] = 0; newPoints[off + 5] = 0;
+                }
 
-                    const prevOff = (i - 1) * 8;
-                    newPoints[prevOff + 6] = 1;
-                    newPoints[prevOff + 3] = 0; newPoints[prevOff + 4] = 0; newPoints[prevOff + 5] = 0;
+                // 2-POINT BLANKING BRIDGE for chase step transitions: never draw a
+                // lit line between two spatial steps that are in different states.
+                if (i > 0) {
+                    const prevStepIndex = chaseSegmentStep((i - 1) / segment.numPoints, steps, direction);
+                    if (prevStepIndex !== stepIndex) {
+                        newPoints[off + 6] = 1;
+                        newPoints[off + 3] = 0; newPoints[off + 4] = 0; newPoints[off + 5] = 0;
+
+                        const prevOff = segment.start + (i - 1) * 8;
+                        newPoints[prevOff + 6] = 1;
+                        newPoints[prevOff + 3] = 0; newPoints[prevOff + 4] = 0; newPoints[prevOff + 5] = 0;
+                    }
                 }
             }
         }

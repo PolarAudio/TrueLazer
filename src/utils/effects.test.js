@@ -915,6 +915,110 @@ describe('applyDelay channel mode regression', () => {
   });
 });
 
+describe('slice-local dispatch on distributed buffers (Phase 1)', () => {
+  const mockFrame = (points) => ({
+    points: new Float32Array(points.flatMap(p => [p.x, p.y, 0, 255, 255, 255, 0, 0])),
+    isTypedArray: true
+  });
+  const delayChannel = (instanceId) => ({
+    id: 'delay', instanceId,
+    params: { mode: 'channel', delayAmount: 1 / 30, decay: 1, delayDirection: 'left_to_right' },
+  });
+  const chaseChannel = (instanceId) => ({
+    id: 'chase', instanceId,
+    params: { mode: 'channel', emptyStep: false, decay: 0, speed: 1, overlap: 1, direction: 'left_to_right' },
+  });
+  const frame4 = () => mockFrame([{ x: 1, y: 0 }, { x: 0.5, y: 0 }, { x: -0.5, y: 0 }, { x: -1, y: 0 }]);
+
+  it('rainbow gradient rebases per slice instead of spanning the concatenation', () => {
+    const context = { effectStates: new Map(), assignedDacs: ['a', 'b'], time: 0 };
+    const color = { id: 'color', instanceId: 'p1-rainbow', params: { mode: 'rainbow', rainbowSpread: 1, cycleSpeed: 0, rainbowOffset: 0 } };
+    let result;
+    for (let i = 0; i < 4; i++) result = applyEffects(frame4(), [delayChannel('p1-rd'), color], context);
+
+    const dists = result.points._channelDistributions;
+    expect(dists.size).toBe(2);
+    // Both slices start the gradient at red and match index-for-index.
+    for (let j = 0; j < 4; j++) {
+      const a = dists.get(0).start + j * 8;
+      const b = dists.get(1).start + j * 8;
+      expect([result.points[b + 3], result.points[b + 4], result.points[b + 5]])
+        .toEqual([result.points[a + 3], result.points[a + 4], result.points[a + 5]]);
+    }
+    expect(result.points[dists.get(1).start + 3]).toBe(255);
+    expect(result.points[dists.get(1).start + 4]).toBe(0);
+  });
+
+  it('blanking cuts restart per slice', () => {
+    const context = { effectStates: new Map(), assignedDacs: ['a', 'b'], time: 0 };
+    const blanking = { id: 'blanking', instanceId: 'p1-blank', params: { blankingInterval: 2, spacing: 0, position: 1 } };
+    let result;
+    for (let i = 0; i < 4; i++) result = applyEffects(frame4(), [delayChannel('p1-bd'), blanking], context);
+
+    const dists = result.points._channelDistributions;
+    for (const dacIndex of [0, 1]) {
+      const flags = [];
+      for (let j = 0; j < 4; j++) flags.push(result.points[dists.get(dacIndex).start + j * 8 + 6]);
+      expect(flags).toEqual([0, 1, 0, 1]);
+    }
+  });
+
+  it('segment chase steps restart per slice', () => {
+    const context = { effectStates: new Map(), assignedDacs: ['a', 'b'], chaseTime: 0, time: 0 };
+    const chaseSeg = {
+      id: 'chase', instanceId: 'p1-seg',
+      params: { mode: 'segment', steps: 2, decay: 0, speed: 1, overlap: 1, direction: 'left_to_right', clock: 'time', playstyle: 'repeat' },
+    };
+    let result;
+    for (let i = 0; i < 4; i++) result = applyEffects(frame4(), [delayChannel('p1-sd'), chaseSeg], context);
+
+    const dists = result.points._channelDistributions;
+    // Step 0 is lit in BOTH slices; a global walk would blank slice 1 entirely.
+    expect(result.points[dists.get(0).start + 3]).toBe(255);
+    expect(result.points[dists.get(1).start + 3]).toBe(255);
+    expect(result.points[dists.get(1).start + 6]).toBe(0);
+  });
+
+  it('segment delay reads echoes from each slice', () => {
+    const context = { effectStates: new Map(), assignedDacs: ['a', 'b'], chaseTime: 0, time: 0 };
+    const delaySeg = {
+      id: 'delay', instanceId: 'p1-segdelay',
+      params: { mode: 'segment', steps: 2, delayAmount: 1 / 30, decay: 1, delayDirection: 'left_to_right' },
+    };
+    const marker = (v) => mockFrame(Array.from({ length: 6 }, (_, i) => ({ x: v + i * 0.1, y: 0 })));
+    let result;
+    for (const v of [0, 0.1, 0.2, 0.3]) result = applyEffects(marker(v), [chaseChannel('p1-segchase'), delaySeg], context);
+
+    expect(result.points.length / 8).toBe(12);
+    const dists = result.points._channelDistributions;
+    expect(dists.size).toBe(2);
+    // Slice-local step 1 (local point 3) shows the PREVIOUS frame's slice.
+    expect(result.points[dists.get(0).start + 3 * 8]).toBeCloseTo(0.5);
+    expect(result.points[dists.get(0).start]).toBeCloseTo(0.3);
+  });
+
+  it('frame delay concatenates echoes per slice and rebuilds distributions', () => {
+    const context = { effectStates: new Map(), assignedDacs: ['a', 'b'], chaseTime: 0, time: 0 };
+    const delayFrame = {
+      id: 'delay', instanceId: 'p1-framedelay',
+      params: { mode: 'frame', steps: 2, delayAmount: 1 / 30, decay: 1 },
+    };
+    const frame2 = () => mockFrame([{ x: 1, y: 0 }, { x: 0, y: 0 }]);
+    let result;
+    for (let i = 0; i < 3; i++) result = applyEffects(frame2(), [chaseChannel('p1-framechase'), delayFrame], context);
+
+    // Per slice: echo0 (2pts) + bridge (1pt) + echo1 (2pts) = 5 points.
+    expect(result.points.length / 8).toBe(10);
+    const dists = result.points._channelDistributions;
+    expect(dists.size).toBe(2);
+    expect(dists.get(0).length).toBe(40);
+    expect(dists.get(1)).toEqual({ start: 40, length: 40 });
+    // Slice 1 starts with its OWN current frame point, echo 1 is blank-led.
+    expect(result.points[dists.get(1).start]).toBeCloseTo(1);
+    expect(result.points[dists.get(1).start + 24 + 6]).toBe(1);
+  });
+});
+
 describe('applyWarp (gravitational)', () => {
   const mockFrame = (points) => ({
     points: new Float32Array(points.flatMap(p => [p.x, p.y, 0, 255, 255, 255, 0, 0])),
