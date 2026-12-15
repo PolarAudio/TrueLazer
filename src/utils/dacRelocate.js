@@ -16,12 +16,23 @@ export function channelId(d) { return num(d?.channel ?? d?.serviceID ?? d?.chann
 /** Build discovered output list from DAC roster. */
 export function flattenDiscoveredOutputs(dacs = []) {
   const out = [];
+  const seen = new Set();
   for (const dac of dacs || []) {
     if (!dac) continue;
     const channels = Array.isArray(dac.channels) && dac.channels.length
       ? dac.channels
       : [{ serviceID: dac.channel ?? 0, name: dac.channelName || dac.name || '' }];
     for (const ch of channels) {
+      const channel = num(ch.serviceID ?? ch.channel ?? ch.channelId, 0) ?? 0;
+      const key = [
+        dacType(dac),
+        norm(dac.unitID || ''),
+        norm(dac.ip || ''),
+        String(channel),
+        norm(ch.name || ch.label || ch.channelName || ''),
+      ].join('|');
+      if (seen.has(key)) continue;
+      seen.add(key);
       out.push({
         ...dac,
         ...ch,
@@ -30,8 +41,8 @@ export function flattenDiscoveredOutputs(dacs = []) {
         hostName: dac.hostName || dac.name || '',
         unitID: dac.unitID || '',
         ip: dac.ip || '',
-        channel: num(ch.serviceID ?? ch.channel ?? ch.channelId, 0) ?? 0,
-        serviceID: num(ch.serviceID ?? ch.channel ?? ch.channelId, 0) ?? 0,
+        channel,
+        serviceID: channel,
         channelName: ch.name || ch.label || ch.channelName || '',
       });
     }
