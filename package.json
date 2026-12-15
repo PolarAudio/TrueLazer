@@ -119,14 +119,10 @@
           "arch": [
             "x64"
           ]
-        },
-        {
-          "target": "deb",
-          "arch": [
-            "x64"
-          ]
         }
-      ]
+      ],
+      "maintainer": "PT. Temple Tunes Entertainment <support@truelazer.app>",
+      "synopsis": "Laser show control software"
     },
     "afterPack": "scripts/afterPack.cjs"
   },
@@ -168,5 +164,6 @@
     "react-dom": "^19.3.0",
     "stagelinq": "3.5.5",
     "webmidi": "^3.3.1"
-  }
+  },
+  "homepage": "https://github.com/PolarAudio/TrueLazer"
 }

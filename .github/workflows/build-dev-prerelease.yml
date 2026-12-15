@@ -71,7 +71,6 @@ jobs:
             build_cmd: npm run build:linux
             artifact_glob: |
               release/*.AppImage
-              release/*.deb
               release/*.blockmap
               release/latest-linux.yml
     runs-on: ${{ matrix.os }}
@@ -91,7 +90,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libusb-1.0-0-dev libudev-dev
+          sudo apt-get install -y build-essential cmake python3 libasound2-dev libusb-1.0-0-dev libudev-dev libopenjp2-tools
 
       - name: Install dependencies & rebuild native addons
         shell: bash
