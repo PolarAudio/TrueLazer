@@ -30,6 +30,8 @@
           'Keyboard shortcut mappings distinguish numpad keys from main-row digit keys (Numpad1 vs Digit1).',
           'Optimizer safety trim prefers real geometry over duplicate dwell points when over point budget (reduces visible point loss).',
           'Channel-mode Delay/Chase point blowup fixed (preserve channel distributions across effect passes; avoid per-slice frame-copy blowup).',
+          'DAC relocate/remap opens as a popup modal and dedupes repeated saved/discovered channel rows during network-change remapping.',
+          'Stacked same-type timeline effects (e.g. Chase + Chase, Color + Color) no longer collapse into one instance (#33).',
         ],
       },
     ],
