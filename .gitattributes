@@ -1,2 +1,7 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Keep patch files LF for patch-package on all platforms
+patches/*.patch text eol=lf
+*.sh text eol=lf
+.github/workflows/*.yml text eol=lf
