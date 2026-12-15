@@ -149,24 +149,36 @@ export function evaluateLaneForEffect(lane, time) {
 /**
  * Build the ordered effects array for a channel from its lanes at `time`.
  * Each lane contributes its ACTIVE automation clip, which carries its own
- * `effectId`/`paramId` and per-clip static `values`. Clips that share an effect
- * id are merged into one effect instance whose params carry every automated
- * value plus each clip's own static settings; non-automated params keep the
- * effect's registered defaults (overlaid by the clip's `values`). instanceId is
- * per-channel-plus-effect so stateful effects (delay/chase history, continuous
- * phase) never leak across channels.
+ * `effectId`/`paramId` and per-clip static `values`. Each active clip is a
+ * separate effect instance so stacking multiple effects of the same type works
+ * (e.g. two chase effects, or two color effects). instanceId is per-channel +
+ * clip/lane identity so stateful effects (delay/chase history, continuous
+ * phase) never leak across channels or across stacked instances.
  */
 export function buildChannelEffects(lanes = [], time, channelId = '') {
-    const byEffect = new Map();
+    // First pass: detect if same effect type has multiple distinct real clips
+    // active at once (intentional stacking, issue #33). Only then split;
+    // otherwise merge by effect type to preserve legacy multi-lane composition.
+    const active = [];
     for (const lane of lanes || []) {
         const clip = automationClipAt(lane, time);
         if (!clip || !clip.effectId) continue;
+        active.push({ lane, clip });
+    }
+    const realIdsByEffect = new Map();
+    for (const { clip } of active) {
+        if (!clip.id) continue;
+        let ids = realIdsByEffect.get(clip.effectId);
+        if (!ids) { ids = new Set(); realIdsByEffect.set(clip.effectId, ids); }
+        ids.add(clip.id);
+    }
+
+    const byEffect = new Map();
+    for (const { lane, clip } of active) {
         const ctrl = getLaneParam(clip);
         // A curve can only drive a continuous 'range' param. An effect whose
         // params are all static (Invert's checkboxes) has no range param at
         // all, so the clip drives it through its own stored values instead.
-        // Without this the effect was dropped on the floor: the Inspector
-        // showed working checkboxes that never reached the laser.
         const def = getLaneEffectDef(clip);
         const staticIds = ((def && def.paramControls) || [])
             .filter((c) => c.type !== 'range')
@@ -175,18 +187,20 @@ export function buildChannelEffects(lanes = [], time, channelId = '') {
             const carried = staticIds.filter((id) => clip.values && clip.values[id] !== undefined);
             if (!carried.length) continue; // nothing static to apply
         }
-        let eff = byEffect.get(clip.effectId);
+        const stacked = (realIdsByEffect.get(clip.effectId)?.size || 0) > 1;
+        const key = stacked ? `clip:${clip.id || lane.id}` : `effect:${clip.effectId}`;
+        let eff = byEffect.get(key);
         if (!eff) {
             eff = {
                 id: clip.effectId,
-                instanceId: `auto.${channelId || ''}.${clip.effectId}`,
+                instanceId: stacked
+                    ? `auto.${channelId || ''}.${clip.effectId}.${clip.id || lane.id}`
+                    : `auto.${channelId || ''}.${clip.effectId}`,
                 params: { ...(def?.defaultParams || {}), ...(clip.values || {}) },
             };
-            byEffect.set(clip.effectId, eff);
+            byEffect.set(key, eff);
         } else {
-            // A second clip for the same effect contributes its own static
-            // settings. Only the non-range params: a range param's stored
-            // value is the curve's business, not the clip's.
+            // Same logical instance: merge static settings / params.
             for (const id of staticIds) {
                 if (clip.values && clip.values[id] !== undefined) eff.params[id] = clip.values[id];
             }
@@ -247,26 +261,31 @@ export function applyCueEffectOverrides(effects = [], overrides = {}) {
         const def = effectDefinitions.find((d) => d.id === effId);
         const set = overrides[effId];
         if (!def || !set || typeof set !== 'object') continue;
-        let idx = out.findIndex((e) => e.id === effId);
-        if (idx === -1) {
+        const indices = [];
+        for (let i = 0; i < out.length; i++) {
+            if (out[i].id === effId) indices.push(i);
+        }
+        if (indices.length === 0) {
             out.push({ id: effId, instanceId: `override.${effId}`, params: { ...(def.defaultParams || {}) } });
-            idx = out.length - 1;
+            indices.push(out.length - 1);
             changed = true;
         }
-        let target = out[idx];
-        let effOut = null;
-        for (const paramId of Object.keys(set)) {
-            const ctrl = (def.paramControls || []).find((c) => c.id === paramId);
-            if (!ctrl || ctrl.type === 'range') continue;
-            if (target.params[paramId] !== set[paramId]) {
-                if (!effOut) {
-                    effOut = { ...target, params: { ...(target.params || {}) } };
-                    changed = true;
+        for (const idx of indices) {
+            let target = out[idx];
+            let effOut = null;
+            for (const paramId of Object.keys(set)) {
+                const ctrl = (def.paramControls || []).find((c) => c.id === paramId);
+                if (!ctrl || ctrl.type === 'range') continue;
+                if (target.params[paramId] !== set[paramId]) {
+                    if (!effOut) {
+                        effOut = { ...target, params: { ...(target.params || {}) } };
+                        changed = true;
+                    }
+                    effOut.params[paramId] = set[paramId];
                 }
-                effOut.params[paramId] = set[paramId];
             }
+            if (effOut) out[idx] = effOut;
         }
-        if (effOut) out[idx] = effOut;
     }
     return changed ? out : (out.length === effects.length ? effects : out);
 }
