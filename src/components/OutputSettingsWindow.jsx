@@ -1032,7 +1032,7 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
       <div className="output-settings-modal-content">
         <div className="output-settings-header">
           <h2>{t('outputSettings.title')}</h2>
-            <button className="save-btn" onClick={() => setMatrixMode((m) => !m)} title="MAtrix 2D layout">{matrixMode ? 'List' : 'MAtrix'}</button>
+            <button className="save-btn" onClick={() => setMatrixMode((m) => !m)} title="TrueGrid 2D layout">{matrixMode ? 'List' : 'TrueGrid'}</button>
           <div className="output-settings-header-actions">
             {saveStatus && <span className="output-settings-save-status">{t('outputSettings.' + saveStatus)}</span>}
             <button className="save-btn" onClick={undo} disabled={!canUndo} title={t('outputSettings.undoTitle')}>{t('common.undo')}</button>

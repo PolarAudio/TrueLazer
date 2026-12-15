@@ -283,7 +283,7 @@ const CustomOrderEditor = ({ customOrder = [], assignedDacs = [], dacSettings = 
 
 function readMatrixGroups() { try { return JSON.parse(localStorage.getItem('truelazer.matrix.groups') || '[]') || []; } catch { return []; } }
 
-// Saved MAtrix group picker shared by Chase/Delay and the Phase-2 animated
+// Saved TrueGrid group picker shared by Chase/Delay and the Phase-2 animated
 // effects. Picking a group loads its saved GBW into the effect's sliders
 // once (via onPick); afterwards the sliders own the values.
 const MatrixGroupOrderSelect = ({ value, onPick }) => {

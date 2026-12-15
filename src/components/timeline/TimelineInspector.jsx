@@ -234,14 +234,39 @@ const CueEffectToggles = ({ cues }) => {
     ])];
     if (effectIds.length === 0) return null;
 
-    const setParam = (effectId, paramId, value) => {
-        // Applied to every selected clip; each keeps the overrides it already
-        // had and only this one value changes.
+    const setParams = (effectId, patch) => {
+        // Applied to every selected clip; each keeps the overrides it already had.
         for (const c of list) {
             const cur = c.effectOverrides || {};
-            const next = { ...cur, [effectId]: { ...(cur[effectId] || {}), [paramId]: value } };
+            const next = { ...cur, [effectId]: { ...(cur[effectId] || {}), ...patch } };
             actions.updateCue(c.id, { effectOverrides: next });
         }
+    };
+    const setParam = (effectId, paramId, value) => setParams(effectId, { [paramId]: value });
+
+    const hexToHsv = (hex) => {
+        if (!hex || typeof hex !== 'string') return { h: 0, s: 0, v: 1 };
+        const clean = hex.replace('#', '');
+        const full = clean.length === 3 ? clean.split('').map((ch) => ch + ch).join('') : clean;
+        if (full.length !== 6) return { h: 0, s: 0, v: 1 };
+        const r = parseInt(full.slice(0, 2), 16) / 255;
+        const g = parseInt(full.slice(2, 4), 16) / 255;
+        const b = parseInt(full.slice(4, 6), 16) / 255;
+        const max = Math.max(r, g, b), min = Math.min(r, g, b);
+        const d = max - min;
+        let h = 0;
+        const s = max === 0 ? 0 : d / max;
+        const v = max;
+        if (d !== 0) {
+            switch (max) {
+                case r: h = (g - b) / d + (g < b ? 6 : 0); break;
+                case g: h = (b - r) / d + 2; break;
+                case b: h = (r - g) / d + 4; break;
+                default: h = 0;
+            }
+            h /= 6;
+        }
+        return { h, s, v };
     };
 
     const rows = [];
@@ -282,7 +307,15 @@ const CueEffectToggles = ({ cues }) => {
                             <input
                                 type="color"
                                 value={typeof val === 'string' ? val : '#ffffff'}
-                                onChange={(e) => setParam(effectId, ctrl.id, e.target.value)}
+                                onChange={(e) => {
+                                    const hex = e.target.value;
+                                    if (effectId === 'color' && ctrl.id === 'color') {
+                                        const hsv = hexToHsv(hex);
+                                        setParams(effectId, { color: hex, hue: hsv.h, saturation: hsv.s, brightness: hsv.v });
+                                    } else {
+                                        setParam(effectId, ctrl.id, hex);
+                                    }
+                                }}
                             />
                         </label>
                     ) : (
@@ -294,6 +327,37 @@ const CueEffectToggles = ({ cues }) => {
                             />
                         </label>
                     )}
+                </div>
+            );
+        }
+
+        // Palette colors are stored as an array, not as a paramControl ? render a
+        // small picker grid when the color effect is in palette mode.
+        if (effectId === 'color' && resolved.mode === 'palette') {
+            const paletteColors = Array.isArray(resolved.paletteColors) ? resolved.paletteColors : ['#ff0000', '#00ff00', '#0000ff', '#ffff00'];
+            const paletteSize = Math.max(2, Math.min(16, Number(resolved.paletteSize) || paletteColors.length || 4));
+            rows.push(
+                <div key={`${effectId}.paletteColors`} className="timeline-cue-effect-row">
+                    <div className="timeline-inspector-hint timeline-cue-effect-row-head">
+                        <b>{def.name}</b> ? Palette
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
+                        {Array.from({ length: paletteSize }).map((_, i) => (
+                            <input
+                                key={i}
+                                type="color"
+                                value={typeof paletteColors[i] === 'string' ? paletteColors[i] : '#ffffff'}
+                                onChange={(e) => {
+                                    const next = [...paletteColors];
+                                    while (next.length < paletteSize) next.push('#ffffff');
+                                    next[i] = e.target.value;
+                                    setParams(effectId, { paletteColors: next });
+                                }}
+                                style={{ width: 24, height: 24, padding: 0, border: '1px solid #444', background: 'none', cursor: 'pointer' }}
+                                title={`Color ${i + 1}`}
+                            />
+                        ))}
+                    </div>
                 </div>
             );
         }
@@ -395,7 +459,24 @@ const AutoClipPanel = ({ lane, clip, playheadSec }) => {
                     <input
                         type="color"
                         value={typeof val === 'string' ? val : '#ffffff'}
-                        onChange={(e) => setValue(c.id, e.target.value)}
+                        onChange={(e) => {
+                            const hex = e.target.value;
+                            if (defObj?.id === 'color' && c.id === 'color') {
+                                const clean = hex.replace('#', '');
+                                const full = clean.length === 3 ? clean.split('').map((ch) => ch + ch).join('') : clean;
+                                if (full.length === 6) {
+                                    const r = parseInt(full.slice(0, 2), 16) / 255;
+                                    const g = parseInt(full.slice(2, 4), 16) / 255;
+                                    const b = parseInt(full.slice(4, 6), 16) / 255;
+                                    const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+                                    let h = 0; const sat = max === 0 ? 0 : d / max; const v = max;
+                                    if (d !== 0) { switch (max) { case r: h = (g - b) / d + (g < b ? 6 : 0); break; case g: h = (b - r) / d + 2; break; case b: h = (r - g) / d + 4; break; default: h = 0; } h /= 6; }
+                                    update({ values: { ...values, color: hex, hue: h, saturation: sat, brightness: v } });
+                                    return;
+                                }
+                            }
+                            setValue(c.id, hex);
+                        }}
                     />
                 </label>
             );
@@ -464,6 +545,33 @@ const AutoClipPanel = ({ lane, clip, playheadSec }) => {
                         }
                         return renderControl(c);
                     })}
+
+                    {(defObj?.id === 'color' && resolved.mode === 'palette') && (() => {
+                        const paletteColors = Array.isArray(resolved.paletteColors) ? resolved.paletteColors : ['#ff0000', '#00ff00', '#0000ff', '#ffff00'];
+                        const paletteSize = Math.max(2, Math.min(16, Number(resolved.paletteSize) || paletteColors.length || 4));
+                        return (
+                            <div className="timeline-field">
+                                <span>Palette</span>
+                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
+                                    {Array.from({ length: paletteSize }).map((_, i) => (
+                                        <input
+                                            key={i}
+                                            type="color"
+                                            value={typeof paletteColors[i] === 'string' ? paletteColors[i] : '#ffffff'}
+                                            onChange={(e) => {
+                                                const next = [...paletteColors];
+                                                while (next.length < paletteSize) next.push('#ffffff');
+                                                next[i] = e.target.value;
+                                                setValue('paletteColors', next);
+                                            }}
+                                            style={{ width: 24, height: 24, padding: 0, border: '1px solid #444', background: 'none', cursor: 'pointer' }}
+                                            title={`Color ${i + 1}`}
+                                        />
+                                    ))}
+                                </div>
+                            </div>
+                        );
+                    })()}
                 </>
             ) : (
                 <div className="timeline-inspector-hint">

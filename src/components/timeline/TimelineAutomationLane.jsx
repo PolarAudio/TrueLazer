@@ -428,13 +428,15 @@ const TimelineAutomationLane = ({ lane, gridW, pxPerSecond, snapMode, bpm, fps, 
             const delta = start - d.anchor.startTime;
             for (const n of d.notes) {
                 if (n.kind === 'cue') {
+                    const endTime = n.startTime + n.duration;
                     let newStart = Math.max(0, n.startTime + delta);
+                    newStart = Math.min(newStart, endTime - 0.1);
                     if (trimMode) {
                         const { prevEnd } = getAdjacentCues(state, n.id);
-                        if (prevEnd != null && newStart < prevEnd - 1e-6) newStart = Math.max(0, prevEnd);
+                        if (prevEnd != null && newStart < prevEnd - 1e-6) newStart = Math.max(0, Math.min(prevEnd, endTime - 0.1));
                     }
-                    const newDur = Math.max(0.1, n.startTime + n.duration - newStart);
-                    actions.resizeCue(n.id, newStart, newDur, trimMode ? { trim: n } : undefined);
+                    const newDur = Math.max(0.1, endTime - newStart);
+                    actions.resizeCue(n.id, newStart, newDur, { trim: n });
                 } else {
                     const nextStart = Math.min(Math.max(0, n.startTime + delta), n.startTime + n.duration - 0.05);
                     const nextDur = Math.max(0.05, n.startTime + n.duration - nextStart);
@@ -681,7 +683,7 @@ const TimelineAutomationLane = ({ lane, gridW, pxPerSecond, snapMode, bpm, fps, 
                                     <div
                                         className="timeline-auto-clip-resize left"
                                         title={t('ui.drag_to_trim_the_clip_start')}
-                                        onPointerDown={(e) => startClipDrag(e, c, 'resize-start')}
+                                        onPointerDown={(e) => { e.stopPropagation(); startClipDrag(e, c, 'resize-start'); }}
                                         onPointerMove={onClipDragMove}
                                         onPointerUp={endClipDrag}
                                         onPointerCancel={endClipDrag}
@@ -689,7 +691,7 @@ const TimelineAutomationLane = ({ lane, gridW, pxPerSecond, snapMode, bpm, fps, 
                                     <div
                                         className="timeline-auto-clip-resize right"
                                         title={t('ui.drag_to_extend_trim_the_clip_end')}
-                                        onPointerDown={(e) => startClipDrag(e, c, 'resize-end')}
+                                        onPointerDown={(e) => { e.stopPropagation(); startClipDrag(e, c, 'resize-end'); }}
                                         onPointerMove={onClipDragMove}
                                         onPointerUp={endClipDrag}
                                         onPointerCancel={endClipDrag}

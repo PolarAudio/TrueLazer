@@ -751,7 +751,9 @@ export function applyColor(points, numPoints, params, time = 0, matrixPhase = 0)
     } else {
         let fr = r, fg = g, fb = b;
 
-        // HSV Parameters take priority for animation
+        // HSV params drive the color when present (supports hue driver/animation).
+        // The solid color picker syncs HSV on change, so hex and HSV stay aligned.
+        // (Default saturation is 1.0 so unsynced legacy states don't desaturate.)
         if (hue !== undefined && saturation !== undefined && brightness !== undefined) {
             const offsetHue = (((hue + matrixPhase) % 1) + 1) % 1;
             [fr, fg, fb] = hsvToRgb(offsetHue, saturation, brightness);

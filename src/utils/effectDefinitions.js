@@ -1,6 +1,6 @@
-// Shared MAtrix phase-distribution params for animated effects (Phase 2).
+// Shared TrueGrid phase-distribution params for animated effects (Phase 2).
 // When matrixMode is on, the engine spreads the frame to one slice per
-// assigned DAC and offsets each slice's animation phase by its matrix step
+// assigned DAC and offsets each slice's animation phase by its TrueGrid step
 // (Groups -> Blocks -> Wings + saved group order). Chase/Delay keep their
 // own channel-scoped variants below.
 const matrixDefaultParams = {
@@ -21,7 +21,7 @@ const matrixDefaultParams = {
 };
 
 const matrixParamControls = [
-  { id: 'matrixMode', label: 'MAtrix', type: 'checkbox' },
+  { id: 'matrixMode', label: 'TrueGrid', type: 'checkbox' },
   { id: 'matrixGroupCount', label: 'Groups', type: 'range', min: 1, max: 64, step: 1, showIf: { matrixMode: true } },
   { id: 'matrixBlockSize', label: 'Blocks', type: 'range', min: 1, max: 64, step: 1, showIf: { matrixMode: true } },
   { id: 'matrixWingCount', label: 'Wings', type: 'range', min: 1, max: 32, step: 1, showIf: { matrixMode: true } },
@@ -104,7 +104,7 @@ export const effectDefinitions = [
       paletteSize: 4,
       paletteSpread: 1.0,
       hue: 0,
-      saturation: 0,
+      saturation: 1.0,
       brightness: 1.0,
       enabled: true,
     },

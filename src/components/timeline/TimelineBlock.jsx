@@ -66,7 +66,7 @@ const TimelineBlock = ({
         const notes = ids
             .map((id) => cues[id])
             .filter(Boolean)
-            .map((c) => ({ kind: 'cue', id: c.id, channelId: c.channelId, startTime: c.startTime, duration: c.duration, isLooping: !!c.isLooping, totalFrames: c.totalFrames || 0, frameStart: c.frameStart || 0, frameCount: c.frameCount ?? null }));
+            .map((c) => ({ kind: 'cue', id: c.id, channelId: c.channelId, startTime: c.startTime, duration: c.duration, isLooping: !!c.isLooping, totalFrames: c.totalFrames || 0, frameStart: c.frameStart || 0, frameCount: c.frameCount ?? null, trimStartRatio: c.trimStartRatio ?? null, trimDurationRatio: c.trimDurationRatio ?? null }));
         if (includeSelectedClips) {
             for (const sc of Array.isArray(selClips) ? selClips : []) {
                 if (!sc || !sc.clipId) continue;
@@ -154,13 +154,15 @@ const TimelineBlock = ({
                             : { startTime: nextStart, duration: nextDur });
                         continue;
                     }
+                    const endTime = n.startTime + n.duration;
                     let newStart = Math.max(0, n.startTime + delta);
+                    newStart = Math.min(newStart, endTime - 0.1);
                     if (trimMode) {
                         const { prevEnd } = getAdjacentCues(state, n.id);
-                        if (prevEnd != null && newStart < prevEnd - 1e-6) newStart = Math.max(0, prevEnd);
+                        if (prevEnd != null && newStart < prevEnd - 1e-6) newStart = Math.max(0, Math.min(prevEnd, endTime - 0.1));
                     }
-                    const newDur = Math.max(0.1, n.startTime + n.duration - newStart);
-                    actions.resizeCue(n.id, newStart, newDur, trimMode ? { trim: n } : undefined);
+                    const newDur = Math.max(0.1, endTime - newStart);
+                    actions.resizeCue(n.id, newStart, newDur, { trim: n });
                 }
             }
         },
@@ -234,11 +236,11 @@ const TimelineBlock = ({
             </div>
             <div
                 className="timeline-block-handle left"
-                onPointerDown={(e) => startDrag(e, 'resize-start')}
+                onPointerDown={(e) => { e.stopPropagation(); startDrag(e, 'resize-start'); }}
             />
             <div
                 className="timeline-block-handle right"
-                onPointerDown={(e) => startDrag(e, 'resize-end')}
+                onPointerDown={(e) => { e.stopPropagation(); startDrag(e, 'resize-end'); }}
             />
         </div>
     );

@@ -508,22 +508,69 @@ const pathDwell = (Number.isFinite(explicitPathDwell) && explicitPathDwell >= 0)
     }
 
     // --- PHASE 5: Safety trim (should rarely trigger now) ---
+    // Prefer dropping redundant dwell duplicates before dropping real geometry.
     if (finalArray.length / 8 > maxPoints) {
         const n = finalArray.length / 8;
-        const step = n / maxPoints;
-        const trimmed = [];
+        const mandatory = new Uint8Array(n);
         let prevBlank = null;
         for (let i = 0; i < n; i++) {
             const off = i * 8;
             const blank = finalArray[off + 6] === 1;
             const blankChanged = prevBlank !== null && blank !== prevBlank;
-            const keep = (i === 0) || (i === n - 1) ||
-                blankChanged ||
-                (Math.floor(i / step) !== Math.floor((i - 1) / step));
-            if (keep) {
-                for (let k = 0; k < 8; k++) trimmed.push(finalArray[off + k]);
-            }
+            if (i === 0 || i === n - 1 || blankChanged) mandatory[i] = 1;
             prevBlank = blank;
+        }
+        // Geometry points: position/blanking/color changed vs previous point.
+        const geom = new Uint8Array(n);
+        for (let i = 1; i < n - 1; i++) {
+            if (mandatory[i]) continue;
+            const off = i * 8;
+            const po = off - 8;
+            const moved = Math.abs(finalArray[off] - finalArray[po]) > 1e-6
+                || Math.abs(finalArray[off + 1] - finalArray[po + 1]) > 1e-6
+                || Math.abs(finalArray[off + 2] - finalArray[po + 2]) > 1e-6
+                || finalArray[off + 6] !== finalArray[po + 6]
+                || finalArray[off + 3] !== finalArray[po + 3]
+                || finalArray[off + 4] !== finalArray[po + 4]
+                || finalArray[off + 5] !== finalArray[po + 5];
+            if (moved) geom[i] = 1;
+        }
+        let mandatoryCount = 0;
+        let geomCount = 0;
+        for (let i = 0; i < n; i++) { if (mandatory[i]) mandatoryCount++; else if (geom[i]) geomCount++; }
+
+        const trimmed = [];
+        const pushPoint = (off) => { for (let k = 0; k < 8; k++) trimmed.push(finalArray[off + k]); };
+
+        if (mandatoryCount + geomCount <= maxPoints) {
+            // Keep all real geometry; fill remaining budget with evenly sampled dwell duplicates.
+            const room = maxPoints - (mandatoryCount + geomCount);
+            let dupTotal = 0;
+            for (let i = 0; i < n; i++) if (!mandatory[i] && !geom[i]) dupTotal++;
+            const dupStep = dupTotal / Math.max(1, room);
+            let dupSeen = 0;
+            let dupKept = 0;
+            for (let i = 0; i < n; i++) {
+                const off = i * 8;
+                if (mandatory[i] || geom[i]) { pushPoint(off); continue; }
+                const take = dupKept < room && (dupSeen === 0 || Math.floor(dupSeen / dupStep) !== Math.floor((dupSeen - 1) / dupStep));
+                if (take) { pushPoint(off); dupKept++; }
+                dupSeen++;
+            }
+        } else {
+            // Even geometry exceeds budget: keep mandatory points and uniformly sample geometry.
+            const room = Math.max(0, maxPoints - mandatoryCount);
+            const step = geomCount / Math.max(1, room);
+            let geomSeen = 0;
+            let geomKept = 0;
+            for (let i = 0; i < n; i++) {
+                const off = i * 8;
+                if (mandatory[i]) { pushPoint(off); continue; }
+                if (!geom[i]) continue;
+                const take = geomKept < room && (geomSeen === 0 || Math.floor(geomSeen / step) !== Math.floor((geomSeen - 1) / step));
+                if (take) { pushPoint(off); geomKept++; }
+                geomSeen++;
+            }
         }
         const trimmedBuffer = new Float32Array(trimmed);
         if (points._channelDistributions) trimmedBuffer._channelDistributions = points._channelDistributions;

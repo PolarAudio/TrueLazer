@@ -304,29 +304,61 @@ export function computeOverlapTrims(state, ids) {
 export function computeIldaTrimPatch(cue, patch) {
     const out = {};
     const oldStart = (patch.trim && patch.trim.startTime != null) ? patch.trim.startTime : (cue.startTime || 0);
-    const oldSpan = Math.max(1e-9, (patch.trim && patch.trim.duration != null) ? patch.trim.duration : (cue.duration || 0));
+    const rawOldSpan = (patch.trim && patch.trim.duration != null) ? patch.trim.duration : cue.duration;
+    const oldSpan = (Number.isFinite(rawOldSpan) && rawOldSpan > 0) ? rawOldSpan : 0;
     const newStart = patch.startTime != null ? patch.startTime : (cue.startTime || 0);
     const newDur = patch.duration != null ? Math.max(0.1, patch.duration) : (cue.duration || 0);
     if (patch.startTime != null) out.startTime = newStart;
     if (patch.duration != null) out.duration = newDur;
-    const total = cue && cue.type === 'ILDA'
-        ? ((patch.trim && Number.isFinite(patch.trim.totalFrames)) ? patch.trim.totalFrames : (cue.totalFrames || 0))
-        : 0;
-    if (!total || !patch.trim) return out;
-    const frameStart0 = Math.max(0, Math.min(Math.floor((patch.trim.frameStart != null ? patch.trim.frameStart : 0)), total - 1));
-    const frameCount0 = (patch.trim.frameCount != null && patch.trim.frameCount > 0)
-        ? Math.min(Math.floor(patch.trim.frameCount), total - frameStart0)
-        : total - frameStart0;
-    // Shrink the window in proportion to the kept time (right-edge drags)…
-    const kept = Math.max(0, Math.min(1, newDur / oldSpan));
-    // …and when the left edge moves alone, the window slides instead.
-    const cut = Math.max(0, Math.min(1, Math.max(0, newStart - oldStart) / oldSpan));
-    let newStartF = Math.min(total - 1, frameStart0 + Math.round(frameCount0 * cut));
-    let newCount = Math.max(1, Math.round(frameCount0 * kept));
-    newCount = Math.min(newCount, total - newStartF);
-    if (newCount < 1) { newStartF = total - 1; newCount = 1; }
-    out.frameStart = newStartF;
-    out.frameCount = Math.max(1, newCount);
+    if (!patch.trim) return out;
+    if (!cue || cue.type !== 'ILDA') return out;
+    if (oldSpan <= 0) return out; // auto/unknown duration: don't corrupt frame window
+
+    // Ratio-based trim (scale-independent). Works even before totalFrames is known.
+    // IMPORTANT: use the drag snapshot as source of truth. Do NOT fall back to
+    // cue's live trim/frames when a snapshot exists, because the cue is updated
+    // on every pointer move and that would compound the trim.
+    const snap = patch.trim;
+    let prevStartRatio = Number.isFinite(snap.trimStartRatio)
+        ? snap.trimStartRatio
+        : (() => {
+            const total = Number(snap.totalFrames) || Number(cue.totalFrames) || 0;
+            const fs0 = Number.isFinite(snap.frameStart) ? snap.frameStart : 0;
+            if (total > 0) return Math.max(0, Math.min(1, fs0 / total));
+            return 0;
+        })();
+    let prevDurRatio = Number.isFinite(snap.trimDurationRatio)
+        ? snap.trimDurationRatio
+        : (() => {
+            const total = Number(snap.totalFrames) || Number(cue.totalFrames) || 0;
+            const fc = (Number.isFinite(snap.frameCount) && snap.frameCount > 0) ? snap.frameCount : 0;
+            if (total > 0 && fc > 0) return Math.max(0.001, Math.min(1, fc / total));
+            return Math.max(0.001, 1 - prevStartRatio);
+        })();
+    // Safety: recover from previously corrupted/saved degenerate ratios.
+    if (!Number.isFinite(prevStartRatio) || !Number.isFinite(prevDurRatio) || prevDurRatio < 0.01 || prevStartRatio >= 0.99 || (prevStartRatio + prevDurRatio) > 1.01) {
+        prevStartRatio = 0;
+        prevDurRatio = 1;
+    }
+
+    const kept = Math.max(0.001, newDur / oldSpan);
+    const cut = (newStart - oldStart) / oldSpan;
+    const nextStartRatio = Math.max(0, Math.min(1, prevStartRatio + prevDurRatio * cut));
+    const nextDurRatio = Math.max(0.001, Math.min(1 - nextStartRatio, prevDurRatio * kept));
+    out.trimStartRatio = nextStartRatio;
+    out.trimDurationRatio = nextDurRatio;
+
+    // Also materialize absolute frame indices when totalFrames is known.
+    const fromTrim = Number(patch.trim.totalFrames);
+    const fromCue = Number(cue.totalFrames);
+    const total = (Number.isFinite(fromTrim) && fromTrim > 0) ? fromTrim : ((Number.isFinite(fromCue) && fromCue > 0) ? fromCue : 0);
+    if (total > 0) {
+        let newStartF = Math.min(Math.max(0, total - 1), Math.round(total * nextStartRatio));
+        let newCount = Math.max(1, Math.round(total * nextDurRatio));
+        newCount = Math.min(newCount, Math.max(1, total - newStartF));
+        out.frameStart = newStartF;
+        out.frameCount = newCount;
+    }
     return out;
 }
 
