@@ -55,20 +55,20 @@ jobs:
       matrix:
         include:
           - os: windows-2022
-            build_script: build:win
+            build_cmd: npm run build:win
             artifact_glob: |
               release/*.exe
               release/*.blockmap
               release/latest.yml
-          - os: macos-14
-            build_script: build:mac
+          - os: macos-latest
+            build_cmd: npx vite build && npx electron-builder --mac --arm64 --publish never
             artifact_glob: |
               release/*.dmg
               release/*.zip
               release/*.blockmap
               release/latest-mac.yml
           - os: ubuntu-22.04
-            build_script: build:linux
+            build_cmd: npm run build:linux
             artifact_glob: |
               release/*.AppImage
               release/*.deb
@@ -102,7 +102,8 @@ jobs:
           npm run build-native
 
       - name: Build application
-        run: npm run ${{ matrix.build_script }}
+        shell: bash
+        run: ${{ matrix.build_cmd || format('npm run {0}', matrix.build_script) }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
