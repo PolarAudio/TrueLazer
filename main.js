@@ -3477,22 +3477,35 @@ function createWindow() {
     djlinkDecksTimer = setTimeout(flushDjlinkDecks, 50);
   };
 
-  // Best-effort: identify which process holds a UDP port (Windows netstat + tasklist).
+  // Best-effort: identify which process holds a UDP port.
   const getPortOwner = (port) =>
     new Promise((resolve) => {
-      execFile('netstat', ['-ano'], { windowsHide: true }, (err, stdout) => {
-        if (err) return resolve(null);
-        const line = String(stdout)
-          .split(/\r?\n/)
-          .find((l) => l.includes('UDP') && l.includes(`:${port}`) && l.includes('0.0.0.0'));
-        if (!line) return resolve(null);
-        const pid = line.trim().split(/\s+/).pop();
-        if (!pid || !/^\d+$/.test(pid)) return resolve(null);
-        execFile('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], { windowsHide: true }, (err2, out2) => {
-          if (err2) return resolve(String(pid));
-          const m = String(out2).match(/"([^"]+)","(\d+)"/);
-          resolve(m ? `${m[1]} (PID ${m[2]})` : String(pid));
+      if (process.platform === 'win32') {
+        execFile('netstat', ['-ano'], { windowsHide: true }, (err, stdout) => {
+          if (err) return resolve(null);
+          const line = String(stdout)
+            .split(/\r?\n/)
+            .find((l) => l.includes('UDP') && l.includes(`:${port}`) && l.includes('0.0.0.0'));
+          if (!line) return resolve(null);
+          const pid = line.trim().split(/\s+/).pop();
+          if (!pid || !/^\d+$/.test(pid)) return resolve(null);
+          execFile('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], { windowsHide: true }, (err2, out2) => {
+            if (err2) return resolve(String(pid));
+            const m = String(out2).match(/"([^"]+)","(\d+)"/);
+            resolve(m ? `${m[1]} (PID ${m[2]})` : String(pid));
+          });
         });
+        return;
+      }
+      // macOS / Linux
+      execFile('lsof', ['-nP', `-iUDP:${port}`], (err, stdout) => {
+        if (err) return resolve(null);
+        const lines = String(stdout).trim().split(/\r?\n/);
+        if (lines.length < 2) return resolve(null);
+        const cols = lines[1].trim().split(/\s+/);
+        const name = cols[0] || 'unknown';
+        const pid = cols[1] || '';
+        resolve(pid ? `${name} (PID ${pid})` : name);
       });
     });
 

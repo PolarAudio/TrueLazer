@@ -10,9 +10,11 @@ permissions:
   contents: write
 
 jobs:
-  build-and-release:
-    runs-on: windows-2022
-
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      current_version: ${{ steps.get_version.outputs.current_version }}
+      should_release: ${{ steps.version_gate.outputs.should_release }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -23,8 +25,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: 'npm'
-          cache-dependency-path: package-lock.json
 
       - name: Get version
         id: get_version
@@ -47,9 +47,54 @@ jobs:
             echo "Version is not -experimental/-patch ($CURRENT_VERSION) - skipping dev prerelease build."
           fi
 
-      - name: Install dependencies & build native addons
-        if: github.event_name == 'workflow_dispatch' || steps.version_gate.outputs.should_release == 'true'
-        shell: pwsh
+  build:
+    needs: version
+    if: github.event_name == 'workflow_dispatch' || needs.version.outputs.should_release == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            build_script: build:win
+            artifact_glob: |
+              release/*.exe
+              release/*.blockmap
+              release/latest.yml
+          - os: macos-14
+            build_script: build:mac
+            artifact_glob: |
+              release/*.dmg
+              release/*.zip
+              release/*.blockmap
+              release/latest-mac.yml
+          - os: ubuntu-22.04
+            build_script: build:linux
+            artifact_glob: |
+              release/*.AppImage
+              release/*.deb
+              release/*.blockmap
+              release/latest-linux.yml
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libusb-1.0-0-dev libudev-dev
+
+      - name: Install dependencies & rebuild native addons
+        shell: bash
         run: |
           npm ci --ignore-scripts
           npm run patches
@@ -57,21 +102,40 @@ jobs:
           npm run build-native
 
       - name: Build application
-        if: github.event_name == 'workflow_dispatch' || steps.version_gate.outputs.should_release == 'true'
-        run: npm run build
+        run: npm run ${{ matrix.build_script }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.os }}
+          path: ${{ matrix.artifact_glob }}
+          if-no-files-found: warn
+
+  release:
+    needs: [version, build]
+    if: github.event_name == 'workflow_dispatch' || needs.version.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -la release-assets
 
       - name: Create GitHub Prerelease
-        if: github.event_name == 'workflow_dispatch' || steps.version_gate.outputs.should_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ steps.get_version.outputs.current_version }}
-          name: TrueLazer v${{ steps.get_version.outputs.current_version }}
+          tag_name: v${{ needs.version.outputs.current_version }}
+          name: TrueLazer v${{ needs.version.outputs.current_version }}
           draft: false
           prerelease: true
-          files: |
-            release/*.exe
-            release/*.blockmap
-            release/latest.yml
+          files: release-assets/*
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
