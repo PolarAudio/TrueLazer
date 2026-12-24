@@ -123,12 +123,12 @@ export function automationClipAt(lane, time) {
 }
 
 /** Evaluate an automation clip/entity's curve at a GLOBAL `time` (clip keyframes are clip-relative). */
-export function evaluateClipAt(clip, time, dflt) {
+export function evaluateClipAt(clip, time, dflt, range = null) {
     if (!clip) return dflt;
     const start = clip.startTime ?? 0;
     const duration = clip.duration ?? Infinity;
     if (time < start || time >= start + duration) return dflt;
-    return evaluateKeyframes(clip.keyframes, time - start, dflt);
+    return evaluateKeyframes(clip.keyframes, time - start, dflt, range || getAutomationRange(clip));
 }
 
 /**
@@ -157,19 +157,26 @@ export function evaluateLaneForEffect(lane, time) {
  */
 export function buildChannelEffects(lanes = [], time, channelId = '') {
     // First pass: detect if same effect type has multiple distinct real clips
-    // active at once (intentional stacking, issue #33). Only then split;
-    // otherwise merge by effect type to preserve legacy multi-lane composition.
+    // active at once (intentional stacking, issue #33). Only split when those
+    // clips drive the SAME parameter (or both static-only) so they override as
+    // separate instances. If they drive DIFFERENT parameters (e.g. color hue on
+    // one track, brightness on another), merge into one effect instance so each
+    // param is controlled individually without resetting the others to defaults.
     const active = [];
     for (const lane of lanes || []) {
         const clip = automationClipAt(lane, time);
         if (!clip || !clip.effectId) continue;
         active.push({ lane, clip });
     }
-    const realIdsByEffect = new Map();
+    const realIdsByEffectParam = new Map();
     for (const { clip } of active) {
         if (!clip.id) continue;
-        let ids = realIdsByEffect.get(clip.effectId);
-        if (!ids) { ids = new Set(); realIdsByEffect.set(clip.effectId, ids); }
+        const ctrl = getLaneParam(clip);
+        const paramKey = ctrl ? `p:${clip.paramId}` : 'static';
+        let byParam = realIdsByEffectParam.get(clip.effectId);
+        if (!byParam) { byParam = new Map(); realIdsByEffectParam.set(clip.effectId, byParam); }
+        let ids = byParam.get(paramKey);
+        if (!ids) { ids = new Set(); byParam.set(paramKey, ids); }
         ids.add(clip.id);
     }
 
@@ -187,7 +194,9 @@ export function buildChannelEffects(lanes = [], time, channelId = '') {
             const carried = staticIds.filter((id) => clip.values && clip.values[id] !== undefined);
             if (!carried.length) continue; // nothing static to apply
         }
-        const stacked = (realIdsByEffect.get(clip.effectId)?.size || 0) > 1;
+        const paramKey = ctrl ? `p:${clip.paramId}` : 'static';
+        const sameParamIds = realIdsByEffectParam.get(clip.effectId)?.get(paramKey);
+        const stacked = (sameParamIds?.size || 0) > 1;
         const key = stacked ? `clip:${clip.id || lane.id}` : `effect:${clip.effectId}`;
         let eff = byEffect.get(key);
         if (!eff) {
@@ -370,6 +379,26 @@ export function resolveEasing(easing) {
     return null;
 }
 
+const LEGACY_RANGES = {
+    GEOMETRY_SCALE: { min: 0, max: 2 },
+    GEOMETRY_ROTATION: { min: -180, max: 180 },
+    GEOMETRY_TRANSLATION_X: { min: -1, max: 1 },
+    GEOMETRY_TRANSLATION_Y: { min: -1, max: 1 },
+    COLOR_MAX_BRIGHTNESS: { min: 0, max: 2 },
+    COLOR_RED: { min: 0, max: 2 },
+    COLOR_GREEN: { min: 0, max: 2 },
+    COLOR_BLUE: { min: 0, max: 2 },
+};
+
+export function getAutomationRange(laneOrClip) {
+    const gen = getLaneGenParam(laneOrClip);
+    if (gen) return { min: gen.min ?? 0, max: gen.max ?? 1 };
+    const ctrl = getLaneParam(laneOrClip);
+    if (ctrl) return { min: ctrl.min ?? 0, max: ctrl.max ?? 2 };
+    const target = laneOrClip?.targetProperty;
+    return LEGACY_RANGES[target] || { min: 0, max: 2 };
+}
+
 function cubicPoint(t, p0, p1, p2, p3, axis) {
     const mt = 1 - t;
     const mt2 = mt * mt;
@@ -436,7 +465,7 @@ export function clampNumber(v, lo, hi) {
  * Priority: tension (FL-studio drag handle) overrides any preset `easing`,
  * which overrides the raw handleIn/handleOut pairs.
  */
-function segmentControlPoints(a, b) {
+function segmentControlPoints(a, b, range = null) {
     const dt = b.time - a.time;
     const dv = b.value - a.value;
 
@@ -447,7 +476,17 @@ function segmentControlPoints(a, b) {
     // curve is monotonic and truly bows (a mirrored-identical pair cancels out
     // and would leave a straight line).
     if (typeof a?.tension === 'number' && isFinite(a.tension)) {
-        const t = clampNumber(a.tension, -1, 1);
+        let t = clampNumber(a.tension, -1, 1);
+        // Keep the visual bow inside the clip/value window. As endpoints move
+        // toward a range edge, scale tension down so the handle/curve stays in
+        // bounds (at the edge the effective bow becomes 0).
+        if (range && Number.isFinite(range.min) && Number.isFinite(range.max) && range.max > range.min) {
+            const vSpan = range.max - range.min;
+            const linearMidV = (a.value + b.value) / 2;
+            const maxUp = (range.max - linearMidV) / (vSpan / 2);
+            const maxDown = (linearMidV - range.min) / (vSpan / 2);
+            t = clampNumber(t, -maxDown, maxUp);
+        }
         const yOut = (1 / 3) + t * (1 / 3); // 0..2/3: elevation of the outgoing control point
         const yIn = (1 / 3) - t * (1 / 3);  // 0..2/3: opposite pull on the incoming side
         return {
@@ -483,7 +522,7 @@ function segmentControlPoints(a, b) {
  * - Before/after ends -> first/last keyframe value
  * - Otherwise Bezier/linear interpolation between the bracketing keyframes
  */
-export function evaluateKeyframes(keyframes, time, defaultValue = 1) {
+export function evaluateKeyframes(keyframes, time, defaultValue = 1, range = null) {
     if (!Array.isArray(keyframes) || keyframes.length === 0) return defaultValue;
     const sorted = [...keyframes].sort((x, y) => x.time - y.time);
     if (time <= sorted[0].time) return sorted[0].value;
@@ -498,7 +537,7 @@ export function evaluateKeyframes(keyframes, time, defaultValue = 1) {
             if (a?.easing === 'hold') {
                 return time < b.time ? a.value : b.value;
             }
-            const segment = segmentControlPoints(a, b);
+            const segment = segmentControlPoints(a, b, range);
             const sameValue = Math.abs(b.value - a.value) < 1e-9;
             if (sameValue && Math.abs(b.time - a.time) < 1e-9) return b.value;
             return solveBezierValue(time, a, segment, b);

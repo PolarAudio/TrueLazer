@@ -642,6 +642,7 @@ export function applyColor(points, numPoints, params, time = 0, matrixPhase = 0)
     } = params;
 
     const cycleTime = time * 0.001 * cycleSpeed;
+    const bri = (typeof brightness === 'number' && isFinite(brightness)) ? Math.max(0, Math.min(1, brightness)) : 1;
     const isTyped = points instanceof Float32Array || (typeof points.length === 'number' && typeof points[0] === 'number');
 
     if (mode === 'palette') {
@@ -664,9 +665,9 @@ export function applyColor(points, numPoints, params, time = 0, matrixPhase = 0)
             const c1 = colors[index % colorCount];
             const c2 = colors[(index + 1) % colorCount];
 
-            const cr = Math.round(c1.r + (c2.r - c1.r) * factor);
-            const cg = Math.round(c1.g + (c2.g - c1.g) * factor);
-            const cb = Math.round(c1.b + (c2.b - c1.b) * factor);
+            const cr = Math.round((c1.r + (c2.r - c1.r) * factor) * bri);
+            const cg = Math.round((c1.g + (c2.g - c1.g) * factor) * bri);
+            const cb = Math.round((c1.b + (c2.b - c1.b) * factor) * bri);
 
             if (isTyped) {
                 const offset = i * 8;
@@ -705,6 +706,7 @@ export function applyColor(points, numPoints, params, time = 0, matrixPhase = 0)
                     case 4: cr = up; cg = 0; cb = 255; break;
                     default: cr = 255; cg = 0; cb = down; break;
                 }
+                if (bri !== 1) { cr = Math.round(cr * bri); cg = Math.round(cg * bri); cb = Math.round(cb * bri); }
 
                 if (isTyped) {
                     const offset = i * 8;

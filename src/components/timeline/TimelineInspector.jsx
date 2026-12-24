@@ -405,7 +405,7 @@ const AutoClipPanel = ({ lane, clip, playheadSec }) => {
     const setValue = (pid, v) => update({ values: { ...values, [pid]: v } });
     const setCurveParam = (pid) => update(isGen ? { genParamId: pid } : { paramId: pid });
 
-    const rangeControls = ((defObj && defObj.paramControls) || []).filter((c) => c.type === 'range');
+    const rangeControls = ((defObj && defObj.paramControls) || []).filter((c) => c.type === 'range' && (!c.showIf || showIfHolds(c.showIf, resolved)));
     const controls = ((defObj && defObj.paramControls) || []).filter((c) => !c.showIf || showIfHolds(c.showIf, resolved));
     const curveValue = automated ? evaluateClipAt(clip, playheadSec ?? 0, laneDefaultValue(clip)) : 0;
 

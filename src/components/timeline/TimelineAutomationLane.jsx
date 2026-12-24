@@ -1,5 +1,6 @@
 import { useTranslation } from '../../i18n';
 import React, { useCallback, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useTimeline, getAdjacentCues } from '../../contexts/TimelineContext';
 import {
     getLaneTarget,
@@ -295,14 +296,14 @@ const TimelineAutomationLane = ({ lane, gridW, pxPerSecond, snapMode, bpm, fps, 
         if (c.id == null) {
             // Legacy (synthesized) clip: keyframes are global times.
             const g = Math.max(0, snapToGrid(xAbs / pxPerSecond, snapMode, { bpm, fps }));
-            const v = evaluateKeyframes(lane.keyframes, xAbs / pxPerSecond, laneDefaultValue(c));
+            const v = evaluateKeyframes(lane.keyframes, xAbs / pxPerSecond, laneDefaultValue(c), getLaneRange(c));
             actions.addKeyframe(lane.id, { time: g, value: clamp(v, maps.range.min, maps.range.max), easing: 'linear' });
             actions.selectKeyframe(null, null);
             return;
         }
         const relRaw = xAbs / pxPerSecond - c.startTime;
         const rel = clamp(snapToGrid(relRaw, snapMode, { bpm, fps }), 0, c.duration);
-        const v = evaluateKeyframes(c.keyframes, Math.max(0, relRaw), laneDefaultValue(c));
+        const v = evaluateKeyframes(c.keyframes, Math.max(0, relRaw), laneDefaultValue(c), getLaneRange(c));
         actions.addKeyframe(lane.id, { time: rel, value: clamp(v, maps.range.min, maps.range.max), easing: 'linear' }, c.id);
         actions.selectKeyframe(null, null); // clicking empty clip space clears selection
         window.dispatchEvent(new CustomEvent('tl-effect-preview-seek', { detail: { time: c.startTime + rel, laneId: lane.id, channelId: lane.channelId } }));
@@ -548,12 +549,13 @@ const TimelineAutomationLane = ({ lane, gridW, pxPerSecond, snapMode, bpm, fps, 
         const kfs = (c.keyframes || []).slice().sort((a, b) => a.time - b.time);
         if (kfs.length === 0) return null;
         const dflt = laneDefaultValue(c);
-        const maps = mapsFor(getLaneRange(c));
+        const range = getLaneRange(c);
+        const maps = mapsFor(range);
         const stepPx = 2;
         const parts = [];
         for (let x = 0; x <= cw + stepPx; x += stepPx) {
             const t = x / pxPerSecond;
-            const v = evaluateKeyframes(kfs, t, dflt);
+            const v = evaluateKeyframes(kfs, t, dflt, range);
             parts.push(`${x === 0 ? 'M' : 'L'}${x.toFixed(1)},${maps.yForValue(v).toFixed(1)}`);
         }
         return parts.join(' ');
@@ -705,7 +707,10 @@ const TimelineAutomationLane = ({ lane, gridW, pxPerSecond, snapMode, bpm, fps, 
                                 const linearMidY = cMaps.yForValue((a.value + b.value) / 2);
                                 const tension = typeof a.tension === 'number' && isFinite(a.tension)
                                     ? clamp(a.tension, -1, 1) : 0;
-                                const y = linearMidY - tension * (innerH / 2);
+                                const maxUp = (linearMidY - PAD) / Math.max(1e-6, innerH / 2);
+                                const maxDown = (PAD + innerH - linearMidY) / Math.max(1e-6, innerH / 2);
+                                const effTension = clamp(tension, -maxDown, maxUp);
+                                const y = linearMidY - effTension * (innerH / 2);
                                 return (
                                     <div
                                         key={`th${a.id}`}
@@ -738,7 +743,7 @@ const TimelineAutomationLane = ({ lane, gridW, pxPerSecond, snapMode, bpm, fps, 
                         </div>
                     );
                 }))}
-                {menu && (
+                {menu && createPortal(
                     <>
                         <div
                             className="timeline-kf-menu-backdrop"
@@ -777,7 +782,8 @@ const TimelineAutomationLane = ({ lane, gridW, pxPerSecond, snapMode, bpm, fps, 
                             <button className="timeline-kf-menu-item" onClick={deleteFromMenu}>{t('ui.delete_keyframe')}</button>
                             <button className="timeline-kf-menu-item" onClick={deleteAllFromMenu}>{t('ui.delete_all_keyframes_on_lane')}</button>
                         </div>
-                    </>
+                    </>,
+                    document.body
                 )}
             </div>
         </div>

@@ -111,9 +111,9 @@ export const effectDefinitions = [
     paramControls: [
       { id: 'mode', label: 'Mode', type: 'select', options: ['solid', 'rainbow', 'palette'] },
       { id: 'color', label: 'Color', type: 'color', showIf: { mode: 'solid' } },
-      { id: 'hue', label: 'Hue', type: 'range', min: 0, max: 1, step: 0.001, showIf: { mode: 'hsv_advanced' } },
-      { id: 'saturation', label: 'Saturation', type: 'range', min: 0, max: 1, step: 0.001, showIf: { mode: 'hsv_advanced' } },
-      { id: 'brightness', label: 'Brightness', type: 'range', min: 0, max: 1, step: 0.001, showIf: { mode: 'hsv_advanced' } },
+      { id: 'brightness', label: 'Brightness', type: 'range', min: 0, max: 1, step: 0.001 },
+      { id: 'hue', label: 'Hue', type: 'range', min: 0, max: 1, step: 0.001, showIf: { mode: 'solid' } },
+      { id: 'saturation', label: 'Saturation', type: 'range', min: 0, max: 1, step: 0.001, showIf: { mode: 'solid' } },
       { id: 'paletteSize', label: 'Palette Size', type: 'range', min: 2, max: 16, step: 1, showIf: { mode: 'palette' } },
       { id: 'paletteSpread', label: 'Spread', type: 'range', min: 0.1, max: 10.0, step: 0.1, showIf: { mode: 'palette' } },
       { id: 'cycleSpeed', label: 'Cycle Speed', type: 'range', min: 0, max: 10, step: 0.1, showIf: { mode: ['rainbow', 'palette'] } },

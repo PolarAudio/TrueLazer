@@ -5,12 +5,25 @@ const os = require('os');
 const IDN_HELLO_UDP_PORT = 7255;
 const BROADCAST_ADDRESS = '255.255.255.255';
 
+const IDNCMD_PING_REQUEST = 0x08;
+const IDNCMD_PING_RESPONSE = 0x09;
 const IDNCMD_SCAN_REQUEST = 0x10;
 const IDNCMD_SCAN_RESPONSE = 0x11;
 const IDNCMD_SERVICEMAP_REQUEST = 0x12;
 const IDNCMD_SERVICEMAP_RESPONSE = 0x13;
+const IDNCMD_UNIT_PARAMETERS_REQUEST = 0x22;
+const IDNCMD_UNIT_PARAMETERS_RESPONSE = 0x23;
 const IDNCMD_RT_CNLMSG = 0x40;
 const IDNCMD_RT_CNLMSG_CLOSE = 0x44;
+
+// TrueLazer locate parameter (vendor/device convention carried over IDN-Hello
+// Unit Parameters). This gives firmware a deterministic "identify/locate LED"
+// command without using laser output.
+const TL_LOCATE_MAGIC = Buffer.from('TLLC', 'ascii'); // TrueLazer Locate
+const TL_LOCATE_VERSION = 0x01;
+const TL_LOCATE_CMD_TRIGGER = 0x01;
+const TL_LOCATE_CMD_OFF = 0x00;
+const TL_LOCATE_STATUS_OK = 0x00;
 
 const IDNVAL_CNKTYPE_LPGRF_FRAME = 0x02;
 const IDNVAL_SMOD_LPGRF_DISCRETE = 0x02;
@@ -413,4 +426,157 @@ function parseServiceMapResponse(msg) {
   }
 }
 
-module.exports = { discoverDacs, sendFrame, sendIdleFrame, getDacServices, closeAll, getNetworkInterfaces, sendCloseChannel };
+// IDN-Hello Ping (0x08/0x09) is a spec-defined control command. We use it as a
+// compatibility locate/identify signal and as a send+receive connectivity check.
+// It does not open a realtime stream and does not turn laser output on.
+function pingDac(ip, timeout = 1000) {
+  return new Promise((resolve) => {
+    const socket = dgram.createSocket('udp4');
+    let done = false;
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { socket.close(); } catch (e) { }
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish({ ok: false, ip, error: 'timeout' }), timeout);
+    socket.on('error', (err) => finish({ ok: false, ip, error: err && err.message ? err.message : String(err) }));
+    const started = Date.now();
+    socket.on('message', (msg, rinfo) => {
+      if (rinfo.address !== ip) return;
+      if (msg.length >= 4 && msg.readUInt8(0) === IDNCMD_PING_RESPONSE) {
+        finish({ ok: true, ip, rttMs: Date.now() - started });
+      }
+    });
+
+    const packet = Buffer.alloc(4);
+    packet.writeUInt8(IDNCMD_PING_REQUEST, 0);
+    packet.writeUInt8(clientGroupFlags, 1);
+    packet.writeUInt16BE(generalSequence++, 2);
+
+    socket.bind({ port: 0 }, () => {
+      socket.send(packet, 0, packet.length, IDN_HELLO_UDP_PORT, ip, (err) => {
+        if (err) finish({ ok: false, ip, error: err.message || String(err) });
+      });
+    });
+  });
+}
+
+function buildLocateParameterPayload(durationMs = 2000, command = TL_LOCATE_CMD_TRIGGER) {
+  const payload = Buffer.alloc(10);
+  TL_LOCATE_MAGIC.copy(payload, 0); // 'TLLC'
+  payload.writeUInt8(TL_LOCATE_VERSION, 4);
+  payload.writeUInt8(command, 5);
+  payload.writeUInt16BE(Math.max(0, Math.min(65535, Math.round(durationMs))), 6);
+  payload.writeUInt16BE(0, 8);
+  return payload;
+}
+
+function parseLocateParameterResponse(msg) {
+  if (!msg || msg.length < 4) return null;
+  const cmd = msg.readUInt8(0);
+  if (cmd !== IDNCMD_UNIT_PARAMETERS_RESPONSE) return null;
+  const res = { command: cmd };
+  if (msg.length >= 14 && msg.slice(4, 8).toString('ascii') === 'TLLC') {
+    res.magic = 'TLLC';
+    res.version = msg.readUInt8(8);
+    res.status = msg.readUInt8(9);
+    res.durationMs = msg.readUInt16BE(10);
+    res.reserved = msg.readUInt16BE(12);
+  }
+  return res;
+}
+
+// Vendor/device parameter locate (future-proof path):
+// sends IDN-Hello UNIT_PARAMETERS_REQUEST (0x22) with a TrueLazer locate payload.
+// Firmware (e.g. IDN-Nico Prime) should turn on/blink its identify LED for the
+// requested duration and answer with UNIT_PARAMETERS_RESPONSE (0x23).
+function sendLocateParameterRequest(ip, options = {}) {
+  const timeout = Math.max(100, Math.min(5000, Number(options.timeout) || 1000));
+  const durationMs = Math.max(0, Math.min(65535, Number(options.durationMs) || 2000));
+  const command = options.off ? TL_LOCATE_CMD_OFF : TL_LOCATE_CMD_TRIGGER;
+  return new Promise((resolve) => {
+    const socket = dgram.createSocket('udp4');
+    let done = false;
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { socket.close(); } catch (e) { }
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish({ ok: false, ip, error: 'timeout', transport: 'unit-parameter' }), timeout);
+    socket.on('error', (err) => finish({ ok: false, ip, error: err && err.message ? err.message : String(err), transport: 'unit-parameter' }));
+    const started = Date.now();
+    socket.on('message', (msg, rinfo) => {
+      if (rinfo.address !== ip) return;
+      const parsed = parseLocateParameterResponse(msg);
+      if (!parsed) return;
+      const ok = parsed.status === undefined || parsed.status === TL_LOCATE_STATUS_OK;
+      finish({ ok, ip, rttMs: Date.now() - started, transport: 'unit-parameter', response: parsed });
+    });
+
+    const payload = buildLocateParameterPayload(durationMs, command);
+    const packet = Buffer.alloc(4 + payload.length);
+    packet.writeUInt8(IDNCMD_UNIT_PARAMETERS_REQUEST, 0);
+    packet.writeUInt8(clientGroupFlags, 1);
+    packet.writeUInt16BE(generalSequence++, 2);
+    payload.copy(packet, 4);
+
+    socket.bind({ port: 0 }, () => {
+      socket.send(packet, 0, packet.length, IDN_HELLO_UDP_PORT, ip, (err) => {
+        if (err) finish({ ok: false, ip, error: err.message || String(err), transport: 'unit-parameter' });
+      });
+    });
+  });
+}
+
+async function locateDac(ip, options = {}) {
+  const count = Math.max(1, Math.min(10, Number(options.count) || 3));
+  const intervalMs = Math.max(50, Math.min(2000, Number(options.intervalMs) || 250));
+  const timeout = Math.max(100, Math.min(5000, Number(options.timeout) || 800));
+  const durationMs = Math.max(0, Math.min(65535, Number(options.durationMs) || 2000));
+
+  // Primary: vendor/device unit-parameter locate (TLLC over 0x22). This is the
+  // future-proof path for firmware that implements an identify LED.
+  const parameter = await sendLocateParameterRequest(ip, { timeout, durationMs });
+
+  // Compatibility: ping burst (spec-defined send+receive control command). Also
+  // gives clear activity on devices that only react to ping.
+  const pings = [];
+  for (let i = 0; i < count; i++) {
+    const r = await pingDac(ip, timeout);
+    pings.push(r);
+    if (i < count - 1) {
+      await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    }
+  }
+  const pingOkCount = pings.filter((r) => r && r.ok).length;
+  const ok = !!(parameter && parameter.ok) || pingOkCount > 0;
+  return {
+    ok,
+    ip,
+    sent: count + 1,
+    received: (parameter && parameter.ok ? 1 : 0) + pingOkCount,
+    parameter,
+    pings,
+    // Back-compat for existing UI/result readers.
+    results: pings,
+  };
+}
+
+module.exports = {
+  discoverDacs,
+  sendFrame,
+  sendIdleFrame,
+  getDacServices,
+  closeAll,
+  getNetworkInterfaces,
+  sendCloseChannel,
+  pingDac,
+  locateDac,
+  sendLocateParameterRequest,
+  buildLocateParameterPayload,
+  parseLocateParameterResponse,
+};

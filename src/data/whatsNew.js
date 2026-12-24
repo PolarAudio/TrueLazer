@@ -12,6 +12,7 @@
           'TrueGrid (output distribution, renamed from MAtrix) for channel-mode effects: Groups/Blocks/Wings ordering, mirrored wing pairing, saved output-group layouts, and per-slice phase distribution/spread shaping (Phase/Phase Size/Low/High/Form) for animated effects.',
           'Multi-MIDI device support for Showcontrol (mappings can target specific input/output devices; legacy mappings match the first available device).',
           'DAC relocate/remap workflow for network changes: match by DAC type/name/channel (not IP), bulk remap, unresolved flagged, explicit Apply before save.',
+          'IDN Locate (experimental, future hardware): Output Settings Locate button sends an IDN-Hello control identify request (TLLC unit-parameter + ping compatibility) without laser output. No visible impact yet on existing IDN laser devices until firmware implements the locate/LED response.',
         ],
       },
       {
@@ -32,6 +33,8 @@
           'Channel-mode Delay/Chase point blowup fixed (preserve channel distributions across effect passes; avoid per-slice frame-copy blowup).',
           'DAC relocate/remap opens as a popup modal and dedupes repeated saved/discovered channel rows during network-change remapping.',
           'Stacked same-type timeline effects (e.g. Chase + Chase, Color + Color) no longer collapse into one instance (#33).',
+          'Timeline effect clips: same-effect clips with different curve drivers now merge as one effect instance (independent params) while same-driver clips still stack/override; keyframe context menu renders above tracks; curve-driver list filtered by current mode; Color brightness exposed across modes.',
+          'Timeline automation tension handle stays within the clip/value window when endpoints move (bow strength scales near range edges instead of going off-track).',
         ],
       },
     ],

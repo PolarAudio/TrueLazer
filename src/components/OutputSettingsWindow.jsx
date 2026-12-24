@@ -671,6 +671,8 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
   // previous render" the first time the window is opened.
   const [fileStatus, setFileStatus] = useState(null);
   const fileStatusTimerRef = useRef(null);
+  const [locateStatus, setLocateStatus] = useState(null); // null | { state: 'sending'|'ok'|'error', message: string }
+  const locateTimerRef = useRef(null);
 
   // Per-channel undo history. The window applies settings live, so a snapshot
   // is taken before each change; drags are recorded once via the canvas
@@ -696,12 +698,15 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
 
   useEffect(() => () => { if (saveStatusTimerRef.current) clearTimeout(saveStatusTimerRef.current); }, []);
   useEffect(() => () => { if (fileStatusTimerRef.current) clearTimeout(fileStatusTimerRef.current); }, []);
+  useEffect(() => () => { if (locateTimerRef.current) clearTimeout(locateTimerRef.current); }, []);
+  useEffect(() => { setLocateStatus(null); }, [selectedOutputId, show]);
 
   // Flatten DACs to Outputs (Channels)
   const outputs = useMemo(() => {
     const list = [];
     (dacs || []).forEach(dac => {
       if (!dac) return;
+      const dacType = dac.type || (dac.isIdn ? 'idn' : undefined);
       // If the DAC has a 'channels' property (from getDacServices), use it.
       // Otherwise, treat it as a single-channel device (Channel 0).
       if (Array.isArray(dac.channels) && dac.channels.length > 0) {
@@ -714,7 +719,8 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
              displayName: custom || `${dac.hostName || dac.unitID || 'DAC'} : ${ch.name || `CH ${ch.serviceID}`}`,
              ip: dac.ip,
              channel: ch.serviceID,
-             dacName: dac.hostName || dac.unitID
+             dacName: dac.hostName || dac.unitID,
+             type: dacType,
            });
         });
       } else {
@@ -725,12 +731,52 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
              displayName: custom || dac.hostName || dac.unitID || `DAC ${dac.ip}`,
              ip: dac.ip,
              channel: 0,
-             dacName: dac.hostName || dac.unitID
+             dacName: dac.hostName || dac.unitID,
+             type: dacType,
          });
       }
     });
     return list;
   }, [dacs, dacSettings]);
+
+  const selectedOutput = useMemo(
+    () => outputs.find((o) => o.id === selectedOutputId) || null,
+    [outputs, selectedOutputId]
+  );
+
+  const handleLocateSelected = async () => {
+    if (!selectedOutput) return;
+    if (!window.electronAPI || typeof window.electronAPI.locateDac !== 'function') {
+      setLocateStatus({ state: 'error', message: t('outputSettings.locateUnavailable') });
+      if (locateTimerRef.current) clearTimeout(locateTimerRef.current);
+      locateTimerRef.current = setTimeout(() => setLocateStatus(null), 3500);
+      return;
+    }
+    if (locateStatus && locateStatus.state === 'sending') return;
+    setLocateStatus({ state: 'sending', message: t('outputSettings.locating') });
+    if (locateTimerRef.current) clearTimeout(locateTimerRef.current);
+    try {
+      const result = await window.electronAPI.locateDac({
+        ip: selectedOutput.ip,
+        type: selectedOutput.type,
+        channel: selectedOutput.channel,
+      });
+      if (result && result.ok) {
+        setLocateStatus({
+          state: 'ok',
+          message: result.received ? t('outputSettings.locateSuccessPing', { count: result.received }) : t('outputSettings.locateSuccess'),
+        });
+      } else {
+        const err = (result && (result.error || result.message)) || t('outputSettings.locateFailed');
+        setLocateStatus({ state: 'error', message: String(err) });
+      }
+    } catch (e) {
+      setLocateStatus({ state: 'error', message: e && e.message ? String(e.message) : t('outputSettings.locateFailed') });
+    } finally {
+      if (locateTimerRef.current) clearTimeout(locateTimerRef.current);
+      locateTimerRef.current = setTimeout(() => setLocateStatus(null), 3500);
+    }
+  };
 
   useEffect(() => {
     if (outputs.length > 0 && !selectedOutputId) {
@@ -1105,6 +1151,18 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
 						<path d="M8 5.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5M4.5 8a3.5 3.5 0 1 1 7 0 3.5 3.5 0 0 1-7 0"/>
 					</svg>
 				</button>
+                <button
+                    className={`tool-btn ${locateStatus && locateStatus.state === 'sending' ? 'active' : ''}`}
+                    onClick={handleLocateSelected}
+                    disabled={!selectedOutput || (locateStatus && locateStatus.state === 'sending')}
+                    title={t('outputSettings.locateHelp')}
+                >
+                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" aria-hidden="true">
+                        <path d="M8 15A7 7 0 1 1 8 1a7 7 0 0 1 0 14m0 1A8 8 0 1 0 8 0a8 8 0 0 0 0 16"/>
+                        <path d="M8 11a3 3 0 1 1 0-6 3 3 0 0 1 0 6m0 1a4 4 0 1 0 0-8 4 4 0 0 0 0 8"/>
+                        <path d="M9.5 8a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0"/>
+                    </svg>
+                </button>
                 
                 <span style={{width: 1, background: '#555', margin: '0 5px'}}></span>
                 
@@ -1295,6 +1353,23 @@ const OutputSettingsWindow = ({ show, onClose, dacs = [], dacSettings = {}, onUp
 
                     <div className="settings-group">
                         <h4>{t('outputSettings.testOutput')}</h4>
+                        <div className="control-row" style={{marginBottom:10, alignItems:'center', gap:8}}>
+                            <label style={{flex:1}} title={t('outputSettings.locateHelp')}>{t('outputSettings.locate')}</label>
+                            <button
+                                className="tool-btn"
+                                onClick={handleLocateSelected}
+                                disabled={!selectedOutput || (locateStatus && locateStatus.state === 'sending')}
+                                title={t('outputSettings.locateHelp')}
+                                style={{ minWidth: 72, opacity: (!selectedOutput || (locateStatus && locateStatus.state === 'sending')) ? 0.6 : 1 }}
+                            >
+                                {locateStatus && locateStatus.state === 'sending' ? t('outputSettings.locating') : t('outputSettings.locate')}
+                            </button>
+                        </div>
+                        {locateStatus && locateStatus.state !== 'sending' && locateStatus.message && (
+                            <div style={{ marginTop: -4, marginBottom: 10, fontSize: '0.75em', color: locateStatus.state === 'error' ? '#ff8a8a' : '#8ad0a0' }}>
+                                {locateStatus.message}
+                            </div>
+                        )}
                         <div className="control-row" style={{marginBottom:10}}>
                             <label style={{flex:1}}>{t('outputSettings.horizontalTestLine')}</label>
                              <input type="checkbox" checked={currentSettings.testLineEnabled} onChange={(e) => updateCurrentSettings({ testLineEnabled: e.target.checked })} />

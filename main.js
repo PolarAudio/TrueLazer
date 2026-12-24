@@ -24,7 +24,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 import dacCommunication from './main/dac-communication.cjs';
-const { discoverDacs, sendFrame, sendIdleFrame, getNetworkInterfaces, getDacServices, closeAll, stopSending, setDacStatusCallback } = dacCommunication;
+const { discoverDacs, sendFrame, sendIdleFrame, getNetworkInterfaces, getDacServices, closeAll, stopSending, setDacStatusCallback, locateDac } = dacCommunication;
 const showbridgeModule = require('./main/showbridge-communication.cjs');
 
 // Companion (Laser Zone Tool) — PIN-protected LAN server for phones/tablets.
@@ -2219,6 +2219,24 @@ function createWindow() {
       // (dacOutputRows), so the phone must still offer that channel.
       recordCompanionScanServices(ip, type, []);
       throw e;
+    }
+  });
+
+  // Identify/locate a selected hardware DAC without turning the laser on.
+  // Used by Output Settings "Locate" to find the physical unit in a rig.
+  ipcMain.handle('dac-locate', async (event, payload = {}) => {
+    const ip = payload && payload.ip;
+    const type = payload && payload.type;
+    if (!ip || typeof ip !== 'string') {
+      return { ok: false, error: 'Missing DAC IP' };
+    }
+    if (typeof locateDac !== 'function') {
+      return { ok: false, ip, type, error: 'Locate is not available' };
+    }
+    try {
+      return await locateDac(ip, type, payload.options || {});
+    } catch (e) {
+      return { ok: false, ip, type, error: e && e.message ? e.message : String(e) };
     }
   });
 
