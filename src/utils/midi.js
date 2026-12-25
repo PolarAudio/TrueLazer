@@ -117,7 +117,9 @@ export const listenToMidiInput = (inputId, callback) => {
             note: e.note.identifier, 
             velocity: e.velocity, 
             controller: null,
-            channel: e.message.channel
+            channel: e.message.channel,
+            deviceId: input.id,
+            deviceName: input.name
         });
       };
 
@@ -127,7 +129,9 @@ export const listenToMidiInput = (inputId, callback) => {
             note: e.note.identifier, 
             velocity: 0, 
             controller: null,
-            channel: e.message.channel
+            channel: e.message.channel,
+            deviceId: input.id,
+            deviceName: input.name
         });
       };
 
@@ -137,7 +141,9 @@ export const listenToMidiInput = (inputId, callback) => {
             controller: e.controller.number, 
             value: e.rawValue, 
             note: null,
-            channel: e.message.channel
+            channel: e.message.channel,
+            deviceId: input.id,
+            deviceName: input.name
         });
       };
 

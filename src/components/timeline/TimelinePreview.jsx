@@ -28,7 +28,7 @@ function scaleRgb(points, factor) {
  * needs the playhead time.
  */
 const TimelinePreview = ({
-    previewFrame, getCompiledFrame, playheadSec }) => {
+    previewFrame, getCompiledFrame, playheadSec, previewChannelId = null }) => {
     const { t } = useTranslation();
     const { state, dacOutputSettings } = useTimeline();
     const canvasRef = useRef(null);
@@ -42,9 +42,11 @@ const TimelinePreview = ({
     const lastCompileAtRef = useRef(0);
 
     const selectedId =
-        state.settings.selectedChannelId && state.channels[state.settings.selectedChannelId]
-            ? state.settings.selectedChannelId
-            : state.channelOrder[0] || null;
+        previewChannelId && state.channels[previewChannelId]
+            ? previewChannelId
+            : (state.settings.selectedChannelId && state.channels[state.settings.selectedChannelId]
+                ? state.settings.selectedChannelId
+                : state.channelOrder[0] || null);
     const channel = selectedId ? state.channels[selectedId] : null;
     const outputs = channel ? getChannelOutputs(channel) : [];
     flipRef.current = outputs.length === 1 ? outputs[0] : null;
@@ -72,6 +74,8 @@ const TimelinePreview = ({
                     eid: c.effectId || null, pid: c.paramId || null,
                     gid: c.genId || null, gpid: c.genParamId || null,
                     v: c.values || null,
+                    keyframes: c.keyframes || null,
+                    color: c.color || null, muted: !!c.muted,
                 })),
                 keys: l.keyframes || null,
             };
@@ -194,8 +198,10 @@ const TimelinePreview = ({
                     const fps = state.settings.fps || 30;
                     const cached = getCompiledFrame ? getCompiledFrame(channel.id) : null;
                     let frame = null;
+                    let compiled = false;
                     if (cached && Math.abs(cached.t - t) <= 2 / fps) {
                         frame = cached.frame;
+                        compiled = true;
                     } else {
                         // No usable DAC frame (paused, laser off, or the track
                         // is not routed): compile here, but no more often than
@@ -204,26 +210,31 @@ const TimelinePreview = ({
                         if (now - lastCompileAtRef.current >= 1000 / fps) {
                             lastCompileAtRef.current = now;
                             frame = previewFrame(channel.id, t);
+                            compiled = true;
                         }
                     }
-                    if (frame) {
-                        const single = flipRef.current;
-                        if (single && (single.flipX || single.flipY)) {
-                            frame = flipPoints(frame, !!single.flipX, !!single.flipY);
-                        }
-                        if (singleSettings) {
-                            if (singleSettings.dimmer !== undefined && singleSettings.dimmer < 1) {
-                                frame = scaleRgb(frame, Math.max(0, singleSettings.dimmer));
+                    if (compiled) {
+                        if (frame) {
+                            const single = flipRef.current;
+                            if (single && (single.flipX || single.flipY)) {
+                                frame = flipPoints(frame, !!single.flipX, !!single.flipY);
                             }
-                            if (singleSettings.transformationEnabled || (singleSettings.safetyZones && singleSettings.safetyZones.length > 0)) {
-                                frame = applyOutputProcessing(
-                                    { points: frame, isTypedArray: !Array.isArray(frame) },
-                                    singleSettings,
-                                    false
-                                ).points;
+                            if (singleSettings) {
+                                if (singleSettings.dimmer !== undefined && singleSettings.dimmer < 1) {
+                                    frame = scaleRgb(frame, Math.max(0, singleSettings.dimmer));
+                                }
+                                if (singleSettings.transformationEnabled || (singleSettings.safetyZones && singleSettings.safetyZones.length > 0)) {
+                                    frame = applyOutputProcessing(
+                                        { points: frame, isTypedArray: !Array.isArray(frame) },
+                                        singleSettings,
+                                        false
+                                    ).points;
+                                }
                             }
+                            frameRef.current = frame;
+                        } else {
+                            frameRef.current = null;
                         }
-                        frameRef.current = frame;
                     }
                 }
             } else {

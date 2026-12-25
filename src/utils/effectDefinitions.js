@@ -1,3 +1,38 @@
+// Shared TrueGrid phase-distribution params for animated effects (Phase 2).
+// When matrixMode is on, the engine spreads the frame to one slice per
+// assigned DAC and offsets each slice's animation phase by its TrueGrid step
+// (Groups -> Blocks -> Wings + saved group order). Chase/Delay keep their
+// own channel-scoped variants below.
+const matrixDefaultParams = {
+  matrixMode: false,
+  matrixGroupCount: 1,
+  matrixBlockSize: 1,
+  matrixWingCount: 1,
+  matrixDirection: 'left_to_right',
+  matrixGroupName: '',
+  matrixForm: 'linear',
+  // Spread shaping for the per-slice phase offset (fraction of the effect
+  // cycle): offset = Phase + Low + (High - Low) * stepFraction * PhaseSize.
+  // Defaults reproduce the full 0..1 spread across the group cycle.
+  matrixPhase: 0,
+  matrixPhaseSize: 1,
+  matrixLow: 0,
+  matrixHigh: 1,
+};
+
+const matrixParamControls = [
+  { id: 'matrixMode', label: 'TrueGrid', type: 'checkbox' },
+  { id: 'matrixGroupCount', label: 'Groups', type: 'range', min: 1, max: 64, step: 1, showIf: { matrixMode: true } },
+  { id: 'matrixBlockSize', label: 'Blocks', type: 'range', min: 1, max: 64, step: 1, showIf: { matrixMode: true } },
+  { id: 'matrixWingCount', label: 'Wings', type: 'range', min: 1, max: 32, step: 1, showIf: { matrixMode: true } },
+  { id: 'matrixDirection', label: 'Direction', type: 'select', options: ['left_to_right', 'right_to_left', 'center_to_out', 'out_to_center'], showIf: { matrixMode: true } },
+  { id: 'matrixForm', label: 'Form', type: 'select', options: ['linear', 'sine', 'triangle', 'ramp_down', 'square', 'bounce'], showIf: { matrixMode: true } },
+  { id: 'matrixPhase', label: 'Phase', type: 'range', min: 0, max: 1, step: 0.01, showIf: { matrixMode: true } },
+  { id: 'matrixPhaseSize', label: 'Phase Size', type: 'range', min: 0, max: 1, step: 0.01, showIf: { matrixMode: true } },
+  { id: 'matrixLow', label: 'Low', type: 'range', min: 0, max: 1, step: 0.01, showIf: { matrixMode: true } },
+  { id: 'matrixHigh', label: 'High', type: 'range', min: 0, max: 1, step: 0.01, showIf: { matrixMode: true } },
+];
+
 export const effectDefinitions = [
   {
     id: 'rotate',
@@ -5,6 +40,7 @@ export const effectDefinitions = [
     type: 'transform',
     description: 'Rotates the shape around its center.',
     defaultParams: {
+      ...matrixDefaultParams,
       angle: 0,
       speed: 0,
       direction: 'CW', // 'CW' or 'CCW'
@@ -13,6 +49,7 @@ export const effectDefinitions = [
       { id: 'angle', label: 'Angle', type: 'range', min: 0, max: 360, step: 1 },
       { id: 'speed', label: 'Speed', type: 'range', min: 0, max: 10, step: 0.1 },
       { id: 'direction', label: 'Direction', type: 'select', options: ['CW', 'CCW'] },
+      ...matrixParamControls,
     ],
   },
   {
@@ -53,8 +90,11 @@ export const effectDefinitions = [
     type: 'color',
     description: 'Changes the color of the shape with solid, rainbow or custom palette modes.',
     defaultParams: {
+      ...matrixDefaultParams,
       mode: 'solid',
-      color: '#ffffff',
+      // Must match the HSV defaults below (hue 0, saturation 1, brightness 1 = red),
+      // otherwise pickers show white while the laser outputs red.
+      color: '#ff0000',
       r: 255,
       g: 255,
       b: 255,
@@ -66,22 +106,24 @@ export const effectDefinitions = [
       paletteSize: 4,
       paletteSpread: 1.0,
       hue: 0,
-      saturation: 0,
+      saturation: 1.0,
       brightness: 1.0,
       enabled: true,
     },
     paramControls: [
       { id: 'mode', label: 'Mode', type: 'select', options: ['solid', 'rainbow', 'palette'] },
-      { id: 'color', label: 'Color', type: 'color', showIf: { mode: 'solid' } },
-      { id: 'hue', label: 'Hue', type: 'range', min: 0, max: 1, step: 0.001, showIf: { mode: 'hsv_advanced' } },
-      { id: 'saturation', label: 'Saturation', type: 'range', min: 0, max: 1, step: 0.001, showIf: { mode: 'hsv_advanced' } },
-      { id: 'brightness', label: 'Brightness', type: 'range', min: 0, max: 1, step: 0.001, showIf: { mode: 'hsv_advanced' } },
+      // Solid colour is edited through the HSV sliders (hue/saturation/brightness);
+      // `color` hex in defaultParams is kept in sync as the canonical hex mirror.
+      { id: 'brightness', label: 'Brightness', type: 'range', min: 0, max: 1, step: 0.001 },
+      { id: 'hue', label: 'Hue', type: 'range', min: 0, max: 1, step: 0.001, showIf: { mode: 'solid' } },
+      { id: 'saturation', label: 'Saturation', type: 'range', min: 0, max: 1, step: 0.001, showIf: { mode: 'solid' } },
       { id: 'paletteSize', label: 'Palette Size', type: 'range', min: 2, max: 16, step: 1, showIf: { mode: 'palette' } },
       { id: 'paletteSpread', label: 'Spread', type: 'range', min: 0.1, max: 10.0, step: 0.1, showIf: { mode: 'palette' } },
       { id: 'cycleSpeed', label: 'Cycle Speed', type: 'range', min: 0, max: 10, step: 0.1, showIf: { mode: ['rainbow', 'palette'] } },
       { id: 'rainbowSpread', label: 'Rainbow Spread', type: 'range', min: 0.1, max: 10.0, step: 0.1, showIf: { mode: 'rainbow' } },
       { id: 'rainbowOffset', label: 'Offset', type: 'range', min: 0, max: 360, step: 1, showIf: { mode: ['rainbow', 'palette'] } },
       { id: 'rainbowPalette', label: 'Preset', type: 'select', options: ['rainbow', 'fire', 'ice', 'cyber'], showIf: { mode: 'rainbow' } },
+      ...matrixParamControls,
     ],
   },
   {
@@ -90,6 +132,7 @@ export const effectDefinitions = [
     type: 'animation',
     description: 'Applies a wave distortion to the shape.',
     defaultParams: {
+      ...matrixDefaultParams,
       amplitude: 0.1,
       frequency: 10,
       speed: 1,
@@ -100,6 +143,7 @@ export const effectDefinitions = [
       { id: 'frequency', label: 'Frequency', type: 'range', min: 1, max: 50, step: 1 },
       { id: 'speed', label: 'Speed', type: 'range', min: 0.1, max: 10, step: 0.1 },
       { id: 'direction', label: 'Direction', type: 'select', options: ['x', 'y'] },
+      ...matrixParamControls,
     ],
   },
   {
@@ -130,6 +174,7 @@ export const effectDefinitions = [
     type: 'transform',
     description: 'Moves points and bounces them off the borders.',
     defaultParams: {
+      ...matrixDefaultParams,
       speedX: 0.1,
       speedY: 0.1,
       sizeX: 1.0,
@@ -141,6 +186,7 @@ export const effectDefinitions = [
       { id: 'speedY', label: 'Speed Y', type: 'range', min: 0, max: 2.0, step: 0.01 },
       { id: 'sizeX', label: 'Size X', type: 'range', min: 0.1, max: 2.0, step: 0.01 },
       { id: 'sizeY', label: 'Size Y', type: 'range', min: 0.1, max: 2.0, step: 0.01 },
+      ...matrixParamControls,
     ],
     linkPairs: [['speedX', 'speedY'], ['sizeX', 'sizeY']],
   },
@@ -158,6 +204,12 @@ export const effectDefinitions = [
       decay: 0.8,
       steps: 10,
       customOrder: [],
+      matrixMode: false,
+      matrixGroupCount: 1,
+      matrixBlockSize: 1,
+      matrixWingCount: 1,
+      matrixDirection: 'left_to_right',
+      matrixGroupName: '',
       enabled: true,
     },
     paramControls: [
@@ -165,6 +217,12 @@ export const effectDefinitions = [
       { id: 'playstyle', label: 'Playstyle', type: 'select', options: ['once', 'repeat'] },
       { id: 'useCustomOrder', label: 'Custom Order', type: 'checkbox', showIf: { mode: 'channel' } },
       { id: 'delayDirection', label: 'Direction', type: 'select', options: ['center_to_out', 'out_to_center', 'left_to_right', 'right_to_left'], showIf: { useCustomOrder: false } },
+      // MAtrix engine (Groups -> Blocks -> Wings, per group; replaces Direction in channel mode)
+      { id: 'matrixMode', label: 'MAtrix', type: 'checkbox', showIf: { mode: 'channel' } },
+      { id: 'matrixGroupCount', label: 'Groups', type: 'range', min: 1, max: 64, step: 1, showIf: { mode: 'channel', matrixMode: true } },
+      { id: 'matrixBlockSize', label: 'Blocks', type: 'range', min: 1, max: 64, step: 1, showIf: { mode: 'channel', matrixMode: true } },
+      { id: 'matrixWingCount', label: 'Wings', type: 'range', min: 1, max: 32, step: 1, showIf: { mode: 'channel', matrixMode: true } },
+      { id: 'matrixDirection', label: 'Direction', type: 'select', options: ['left_to_right', 'right_to_left', 'center_to_out', 'out_to_center'], showIf: { mode: 'channel', matrixMode: true } },
       { id: 'steps', label: 'Steps', type: 'range', min: 2, max: 20, step: 1, showIf: { mode: ['segment', 'frame'] } },
       { id: 'delayAmount', label: 'Delay Time', type: 'range', min: 0.1, max: 10, step: 0.1 },
       { id: 'decay', label: 'Decay', type: 'range', min: 0, max: 1, step: 0.01 },
@@ -187,6 +245,12 @@ export const effectDefinitions = [
       direction: 'left_to_right',
       useCustomOrder: false,
       customOrder: [],
+      matrixMode: false,
+      matrixGroupCount: 1,
+      matrixBlockSize: 1,
+      matrixWingCount: 1,
+      matrixDirection: 'left_to_right',
+      matrixGroupName: '',
       enabled: true,
     },
     paramControls: [
@@ -200,6 +264,12 @@ export const effectDefinitions = [
       { id: 'overlap', label: 'Overlap', type: 'range', min: 1, max: 4, step: 1 },
       { id: 'useCustomOrder', label: 'Custom Order', type: 'checkbox', showIf: { mode: 'channel' } },
       { id: 'direction', label: 'Direction', type: 'select', options: ['center_to_out', 'out_to_center', 'left_to_right', 'right_to_left'], showIf: { useCustomOrder: false } },
+      // MAtrix engine (Groups -> Blocks -> Wings, per group; direction is effect-only)
+      { id: 'matrixMode', label: 'MAtrix', type: 'checkbox', showIf: { mode: 'channel' } },
+      { id: 'matrixGroupCount', label: 'Groups', type: 'range', min: 1, max: 64, step: 1, showIf: { mode: 'channel', matrixMode: true } },
+      { id: 'matrixBlockSize', label: 'Blocks', type: 'range', min: 1, max: 64, step: 1, showIf: { mode: 'channel', matrixMode: true } },
+      { id: 'matrixWingCount', label: 'Wings', type: 'range', min: 1, max: 32, step: 1, showIf: { mode: 'channel', matrixMode: true } },
+      { id: 'matrixDirection', label: 'Direction', type: 'select', options: ['left_to_right', 'right_to_left', 'center_to_out', 'out_to_center'], showIf: { mode: 'channel', matrixMode: true } },
     ]
   },
   {
@@ -226,12 +296,14 @@ export const effectDefinitions = [
     type: 'animation',
     description: 'Applies a strobe effect to the laser output.',
     defaultParams: {
+      ...matrixDefaultParams,
       strobeSpeed: 100,
       strobeAmount: 0.5,
     },
     paramControls: [
       { id: 'strobeSpeed', label: 'Strobe Speed (ms)', type: 'range', min: 10, max: 1000, step: 10 },
       { id: 'strobeAmount', label: 'Strobe Amount (0-1)', type: 'range', min: 0, max: 1, step: 0.01 },
+      ...matrixParamControls,
     ],
   },
   {
@@ -285,6 +357,7 @@ export const effectDefinitions = [
     type: 'animation',
     description: 'Adds procedural noise displacement to points.',
     defaultParams: {
+      ...matrixDefaultParams,
       type: 'perlin',
       amplitude: 0.1,
       scale: 10,
@@ -299,6 +372,7 @@ export const effectDefinitions = [
       { id: 'speed', label: 'Speed', type: 'range', min: 0, max: 10, step: 0.1 },
       { id: 'octaves', label: 'Octaves', type: 'range', min: 1, max: 4, step: 1 },
       { id: 'seed', label: 'Seed', type: 'range', min: 0, max: 1000, step: 1 },
+      ...matrixParamControls,
     ],
   },
   {

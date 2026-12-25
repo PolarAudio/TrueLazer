@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { useTranslation } from '../i18n';
 import { effectDefinitions } from '../utils/effectDefinitions';
 import Mappable from './Mappable';
@@ -7,6 +7,7 @@ import DualRangeSlider from './DualRangeSlider';
 import CollapsiblePanel from './CollapsiblePanel';
 import AnimationControls from './AnimationControls';
 import ColorPicker from './ColorPicker';
+import { hsvToHex, effectSolidColor } from '../utils/timelineClipColor';
 import { PresetSelector } from './PresetSelector';
 
 const EffectParameter = ({ control, value, onChange, animSettings, onAnimChange, effectId, context, progressRef, workerId, clipDuration, bpm, getFftLevels, uiState, onUpdateUiState, paramKey, link = null }) => {
@@ -43,6 +44,12 @@ const EffectParameter = ({ control, value, onChange, animSettings, onAnimChange,
     const currentRange = animSettings?.range || [control.min, control.max];
     const handleRangeChange = (newRange) => {
         onAnimChange({ ...animSettings, range: newRange });
+    };
+
+    const openParamOptions = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setExpanded(true);
     };
 
     // Wrap onAnimChange for AnimationControls to ensure range is present
@@ -126,6 +133,7 @@ const EffectParameter = ({ control, value, onChange, animSettings, onAnimChange,
                                     clipDuration={clipDuration}
                                     bpm={bpm}
                                     getFftLevels={getFftLevels}
+                                    onContextMenu={openParamOptions}
                                 />
                             </Mappable>
                         )
@@ -274,22 +282,51 @@ const CustomOrderEditor = ({ customOrder = [], assignedDacs = [], dacSettings = 
     );
 };
 
+function readMatrixGroups() { try { return JSON.parse(localStorage.getItem('truelazer.matrix.groups') || '[]') || []; } catch { return []; } }
+
+// Saved TrueGrid group picker shared by Chase/Delay and the Phase-2 animated
+// effects. Picking a group loads its saved GBW into the effect's sliders
+// once (via onPick); afterwards the sliders own the values.
+const MatrixGroupOrderSelect = ({ value, onPick }) => {
+    const [groups, setGroups] = useState(readMatrixGroups);
+    useEffect(() => {
+        const refresh = () => setGroups(readMatrixGroups());
+        refresh();
+        window.addEventListener('tl-matrix-groups-changed', refresh);
+        return () => window.removeEventListener('tl-matrix-groups-changed', refresh);
+    }, []);
+    return (
+        <div className="control-group" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '10px', marginBottom: '6px' }}>
+            <label style={{ color: '#aaa' }}>Group order</label>
+            <select
+                value={value || ''}
+                onChange={(e) => {
+                    const name = e.target.value;
+                    const group = (groups || []).find((g) => g && g.name === name) || null;
+                    onPick(name, group);
+                }}
+                style={{ flex: 1, fontSize: '10px', background: '#333', border: '1px solid #555', color: 'white' }}
+            >
+                <option value="">Assigned order / unsaved</option>
+                {(groups || []).map((g) => g && g.name ? <option key={g.name} value={g.name}>{g.name}</option> : null)}
+            </select>
+        </div>
+    );
+};
+
+const syncMatrixGroupPick = (onParamChange) => (name, group) => {
+    onParamChange('matrixGroupName', name);
+    if (group) {
+        onParamChange('matrixGroupCount', group.groupCount ?? 1);
+        onParamChange('matrixBlockSize', group.blockSize ?? 1);
+        onParamChange('matrixWingCount', group.wingCount ?? 1);
+    }
+};
+
 const ColorEffectEditor = ({ effect, onParamChange, syncSettings, onSetParamSync, context, progressRef, workerId, clipDuration, bpm, getFftLevels, uiState, onUpdateUiState }) => {
-    const { mode, color, paletteColors = [], paletteSize = 4 } = effect.params;
+    const { mode, hue, saturation, brightness, paletteColors = [], paletteSize = 4 } = effect.params;
     const [activePaletteIndex, setActivePaletteIndex] = useState(0);
     const { t } = useTranslation();
-
-    // Track advanced HSV visibility in clip UI state
-    const showHsv = !!uiState?.showHsv?.[effect.instanceId || effect.id];
-    const setShowHsv = (val) => {
-        if (onUpdateUiState) {
-            onUpdateUiState({
-                showHsv: {
-                    [effect.instanceId || effect.id]: val
-                }
-            });
-        }
-    };
 
     const updatePaletteColor = (hex) => {
         const newColors = [...paletteColors];
@@ -300,36 +337,10 @@ const ColorEffectEditor = ({ effect, onParamChange, syncSettings, onSetParamSync
 
     const effectDefinition = effectDefinitions.find(d => d.id === 'color');
 
-    // Helper to convert Hex to HSV for the sliders
-    const hexToHsvLocal = (hex) => {
-        if (!hex) return { h: 0, s: 0, v: 1 };
-        const r = parseInt(hex.slice(1, 3), 16) / 255;
-        const g = parseInt(hex.slice(3, 5), 16) / 255;
-        const b = parseInt(hex.slice(5, 7), 16) / 255;
-        const max = Math.max(r, g, b), min = Math.min(r, g, b);
-        let h, s, v = max;
-        const d = max - min;
-        s = max === 0 ? 0 : d / max;
-        if (max === min) h = 0;
-        else {
-            switch (max) {
-                case r: h = (g - b) / d + (g < b ? 6 : 0); break;
-                case g: h = (b - r) / d + 2; break;
-                case b: h = (r - g) / d + 4; break;
-            }
-            h /= 6;
-        }
-        return { h, s, v };
-    };
-
-    const handleColorPickerChange = (hex) => {
-        onParamChange('color', hex);
-        // Also update HSV params for animation base values
-        const hsv = hexToHsvLocal(hex);
-        onParamChange('hue', hsv.h);
-        onParamChange('saturation', hsv.s);
-        onParamChange('brightness', hsv.v);
-    };
+    // applyColor() takes HSV in preference to `color`, so pickers/swatches must
+    // reflect the effective HSV colour (including legacy projects where `color`
+    // was left at #ffffff while HSV defaults to red).
+    const effectiveSolidColor = effectSolidColor(effect.params);
 
     const presets = [
         { name: 'RGBY', colors: ['#ff0000', '#00ff00', '#0000ff', '#ffff00'] },
@@ -338,7 +349,7 @@ const ColorEffectEditor = ({ effect, onParamChange, syncSettings, onSetParamSync
         { name: 'ICE', colors: ['#0000ff', '#0088ff', '#00ffff', '#ffffff'] }
     ];
 
-    const renderParam = (id) => {
+    const renderParam = (id, onChangeValue = null) => {
         const control = effectDefinition.paramControls.find(c => c.id === id);
         if (!control) return null;
         const paramKey = `${effect.instanceId || effect.id}.${control.id}`;
@@ -347,7 +358,7 @@ const ColorEffectEditor = ({ effect, onParamChange, syncSettings, onSetParamSync
                 key={id}
                 control={control}
                 value={effect.params[id]}
-                onChange={(val) => onParamChange(id, val)}
+                onChange={(val) => (onChangeValue || onParamChange)(id, val)}
                 animSettings={syncSettings[paramKey]}
                 onAnimChange={(newSettings) => onSetParamSync(paramKey, newSettings)}
                 effectId={effect.id}
@@ -369,27 +380,20 @@ const ColorEffectEditor = ({ effect, onParamChange, syncSettings, onSetParamSync
             {renderParam('mode')}
 
             {mode === 'solid' && (
-                <div style={{ marginTop: '10px' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '5px' }}>
-                        <label style={{ fontSize: '11px', color: '#aaa' }}>{t('ui.pick_color')}</label>
-                        <button 
-                            className={`anim-toggle-btn ${showHsv ? 'active' : ''}`}
-                            style={{ background: 'none', border: 'none', color: showHsv ? 'var(--theme-color)' : '#666', cursor: 'pointer', padding: 0, fontSize: '14px' }}
-                            onClick={() => setShowHsv(!showHsv)}
-                            title={t('ui.advanced_hsv_controls')}
-                        >⚙</button>
-                    </div>
-                    
-                    {!showHsv && <ColorPicker color={color || '#ffffff'} onChange={handleColorPickerChange} />}
-                    
-                    {showHsv && (
-                        <div className="hsv-sliders" style={{ padding: '5px', background: 'rgba(0,0,0,0.2)', borderRadius: '4px' }}>
-                            {renderParam('hue')}
-                            {renderParam('saturation')}
-                            {renderParam('brightness')}
-                            <div style={{ marginTop: '5px', height: '10px', borderRadius: '2px', background: color || '#ffffff', border: '1px solid #444' }} />
-                        </div>
-                    )}
+                <div className="hsv-sliders" style={{ marginTop: '10px', padding: '5px', background: 'rgba(0,0,0,0.2)', borderRadius: '4px' }}>
+                    {renderParam('hue', (id, val) => {
+                        onParamChange(id, val);
+                        onParamChange('color', hsvToHex(val, saturation, brightness));
+                    })}
+                    {renderParam('saturation', (id, val) => {
+                        onParamChange(id, val);
+                        onParamChange('color', hsvToHex(hue, val, brightness));
+                    })}
+                    {renderParam('brightness', (id, val) => {
+                        onParamChange(id, val);
+                        onParamChange('color', hsvToHex(hue, saturation, val));
+                    })}
+                    <div style={{ marginTop: '5px', height: '10px', borderRadius: '2px', background: effectiveSolidColor, border: '1px solid #444' }} />
                 </div>
             )}
 
@@ -446,18 +450,42 @@ const ColorEffectEditor = ({ effect, onParamChange, syncSettings, onSetParamSync
                     {renderParam('rainbowPalette')}
                 </div>
             )}
+
+            {renderParam('matrixMode')}
+            {effect.params.matrixMode && (
+                <>
+                    <MatrixGroupOrderSelect value={effect.params.matrixGroupName || ''} onPick={syncMatrixGroupPick(onParamChange)} />
+                    {renderParam('matrixGroupCount')}
+                    {renderParam('matrixBlockSize')}
+                    {renderParam('matrixWingCount')}
+                    {renderParam('matrixDirection')}
+                    {renderParam('matrixForm')}
+                    {renderParam('matrixPhase')}
+                    {renderParam('matrixPhaseSize')}
+                    {renderParam('matrixLow')}
+                    {renderParam('matrixHigh')}
+                </>
+            )}
         </div>
     );
 };
 
 const EffectEditor = ({ effect, assignedDacs = [], dacSettings = {}, onParamChange, onRemove, syncSettings = {}, onSetParamSync, context = {}, progressRef, clipDuration, bpm, getFftLevels, uiState, onUpdateUiState, dragHandle, onRegisterPreset, currentPointCount }) => {
   const { t } = useTranslation();
+  const [matrixGroups, setMatrixGroups] = useState(readMatrixGroups);
+  useEffect(() => {
+    const refresh = () => setMatrixGroups(readMatrixGroups());
+    refresh();
+    window.addEventListener('tl-matrix-groups-changed', refresh);
+    return () => window.removeEventListener('tl-matrix-groups-changed', refresh);
+  }, []);
   if (!effect) return null;
   const effectDefinition = effectDefinitions.find(def => def.id === effect.id);
   if (!effectDefinition) return null;
 
   const isDelay = effect.id === 'delay';
   const isChase = effect.id === 'chase';
+  const isMatrixAnimated = ['rotate', 'wave', 'noise', 'color', 'move', 'strobe'].includes(effect.id);
   const isColor = effect.id === 'color';
   const isEnabled = effect.params.enabled !== false;
   const isChannelMode = effect.params.mode === 'channel';
@@ -517,10 +545,19 @@ const EffectEditor = ({ effect, assignedDacs = [], dacSettings = {}, onParamChan
             type="effect" 
             subType={effect.id} 
             currentParams={effect.params}
+            currentSyncSettings={Object.fromEntries(Object.entries(syncSettings || {}).filter(([key]) => key.startsWith((effect.instanceId || effect.id) + '.')))}
+            syncSettingsPrefix={effect.instanceId || effect.id}
             onRegisterPreset={onRegisterPreset}
             onApplyPreset={(params) => {
                 Object.entries(params).forEach(([key, val]) => {
                     onParamChange(key, val);
+                });
+            }}
+            onApplySyncSettings={(saved) => {
+                const prefix = effect.instanceId || effect.id;
+                Object.entries(saved || {}).forEach(([key, val]) => {
+                    const paramKey = key.includes('.') ? key.slice(key.indexOf('.') + 1) : key;
+                    onSetParamSync(prefix + '.' + paramKey, val);
                 });
             }}
         />
@@ -543,7 +580,7 @@ const EffectEditor = ({ effect, assignedDacs = [], dacSettings = {}, onParamChan
             <>
                 {isDelay && (
                     <>
-                        {effect.params.useCustomOrder && (
+                        {effect.params.useCustomOrder && !effect.params.matrixMode && (
                             <CustomOrderEditor 
                                 customOrder={effect.params.customOrder} 
                                 assignedDacs={assignedDacs}
@@ -559,7 +596,7 @@ const EffectEditor = ({ effect, assignedDacs = [], dacSettings = {}, onParamChan
                     </>
                 )}
 
-                {isChase && effect.params.useCustomOrder && (
+                {isChase && effect.params.useCustomOrder && !effect.params.matrixMode && (
                     <CustomOrderEditor 
                         customOrder={effect.params.customOrder} 
                         assignedDacs={assignedDacs}
@@ -568,8 +605,14 @@ const EffectEditor = ({ effect, assignedDacs = [], dacSettings = {}, onParamChan
                     />
                 )}
 
+                {effect.params.matrixMode && (((isChase || isDelay) && effect.params.mode === 'channel') || isMatrixAnimated) && (
+                    <MatrixGroupOrderSelect value={effect.params.matrixGroupName || ''} onPick={syncMatrixGroupPick(onParamChange)} />
+                )}
+
                 {effectDefinition.paramControls.map(control => {
                 if ((isDelay || isChase) && (['customOrder'].includes(control.id))) return null;
+                if (isChase && control.id === 'direction' && effect.params.matrixMode && effect.params.mode === 'channel') return null;
+                if (isDelay && control.id === 'delayDirection' && effect.params.matrixMode && effect.params.mode === 'channel') return null;
                 if (control.showIf) {
                     const shouldShow = Object.entries(control.showIf).every(([key, value]) => {
                         if (Array.isArray(value)) {

@@ -215,6 +215,25 @@ function startOutput(ip, type) {
     }
 }
 
+// Locate/identify a physical DAC without turning the laser output on.
+// IDN: sends IDN-Hello Ping (0x08) control commands and waits for responses (0x09).
+// Other protocols: not supported (returns a descriptive error).
+async function locateDac(ip, type, options) {
+    if (type === 'idn' || type === 'IDN' || !type) {
+        if (typeof idn.locateDac === 'function') return idn.locateDac(ip, options || {});
+        return { ok: false, ip, error: 'IDN locate not available' };
+    }
+    return { ok: false, ip, type, error: `Locate not supported for ${type}` };
+}
+
+async function pingDac(ip, type, options) {
+    if (type === 'idn' || type === 'IDN' || !type) {
+        if (typeof idn.pingDac === 'function') return idn.pingDac(ip, (options && options.timeout) || 1000);
+        return { ok: false, ip, error: 'IDN ping not available' };
+    }
+    return { ok: false, ip, type, error: `Ping not supported for ${type}` };
+}
+
 function closeAll() {
     idn.closeAll();
     etherdream.closeAll();
@@ -229,6 +248,8 @@ module.exports = {
     connectDac,
     startOutput,
     stopSending,
+    locateDac,
+    pingDac,
     closeAll,
     getNetworkInterfaces: idn.getNetworkInterfaces,
     setDacStatusCallback

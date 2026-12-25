@@ -2,7 +2,8 @@ import { useTranslation } from '../../i18n';
 import React, { useCallback, useMemo, useRef } from 'react';
 import { useTimeline, getAdjacentCues } from '../../contexts/TimelineContext';
 import { timeToPx, pxToTime, snapToGrid } from '../../utils/timelineTime';
-import { clipBlockStyle } from '../../utils/timelineClipColor';
+import { clipBlockStyle, cueColorOrDefault } from '../../utils/timelineClipColor';
+import paletteFillUrl from 'bootstrap-icons/icons/palette-fill.svg?url';
 
 /**
  * A single cue block on the timeline. Pointer-based drag (move) and resize via
@@ -65,7 +66,7 @@ const TimelineBlock = ({
         const notes = ids
             .map((id) => cues[id])
             .filter(Boolean)
-            .map((c) => ({ kind: 'cue', id: c.id, channelId: c.channelId, startTime: c.startTime, duration: c.duration, isLooping: !!c.isLooping, totalFrames: c.totalFrames || 0, frameStart: c.frameStart || 0, frameCount: c.frameCount ?? null }));
+            .map((c) => ({ kind: 'cue', id: c.id, channelId: c.channelId, startTime: c.startTime, duration: c.duration, isLooping: !!c.isLooping, totalFrames: c.totalFrames || 0, frameStart: c.frameStart || 0, frameCount: c.frameCount ?? null, trimStartRatio: c.trimStartRatio ?? null, trimDurationRatio: c.trimDurationRatio ?? null }));
         if (includeSelectedClips) {
             for (const sc of Array.isArray(selClips) ? selClips : []) {
                 if (!sc || !sc.clipId) continue;
@@ -153,13 +154,15 @@ const TimelineBlock = ({
                             : { startTime: nextStart, duration: nextDur });
                         continue;
                     }
+                    const endTime = n.startTime + n.duration;
                     let newStart = Math.max(0, n.startTime + delta);
+                    newStart = Math.min(newStart, endTime - 0.1);
                     if (trimMode) {
                         const { prevEnd } = getAdjacentCues(state, n.id);
-                        if (prevEnd != null && newStart < prevEnd - 1e-6) newStart = Math.max(0, prevEnd);
+                        if (prevEnd != null && newStart < prevEnd - 1e-6) newStart = Math.max(0, Math.min(prevEnd, endTime - 0.1));
                     }
-                    const newDur = Math.max(0.1, n.startTime + n.duration - newStart);
-                    actions.resizeCue(n.id, newStart, newDur, trimMode ? { trim: n } : undefined);
+                    const newDur = Math.max(0.1, endTime - newStart);
+                    actions.resizeCue(n.id, newStart, newDur, { trim: n });
                 }
             }
         },
@@ -195,8 +198,28 @@ const TimelineBlock = ({
             onDoubleClick={(e) => { e.stopPropagation(); actions.select(cue.id, cue.channelId); }}
             title={`${cue.name} · ${cue.startTime.toFixed(2)}s → ${(cue.startTime + cue.duration).toFixed(2)}s${cue.muted ? '\nMuted' : ''}${overlapping ? '\n⚠ overlaps another clip — use Trim to prevent' : ''}${trimMode ? '\nTrim mode: resize clamps at neighbouring clips' : ''}`}
         >
+            <div className="timeline-block-header">
             <div className="timeline-block-icon">{isIlda ? '◈' : '✦'}</div>
             <div className="timeline-block-name">{cue.name}</div>
+            <button
+                className="timeline-clip-color"
+                title="Change color"
+                onPointerDown={(e) => { e.stopPropagation(); }}
+                onClick={(e) => { e.stopPropagation(); e.currentTarget.nextSibling?.click?.(); }}
+                style={{ background: 'transparent', border: 'none', color: '#fff', cursor: 'pointer', padding: '0 2px', flexShrink: 0, display: 'inline-flex', alignItems: 'center' }}
+            >
+                <img src={paletteFillUrl} width="12" height="12" alt="" aria-hidden="true" style={{ display: 'block', filter: 'brightness(0) invert(1)' }} />
+            </button>
+            <input
+                type="color"
+                value={cue.color || cueColorOrDefault(cue)}
+                onPointerDown={(e) => { e.stopPropagation(); }}
+                onClick={(e) => e.stopPropagation()}
+                onChange={(e) => { e.stopPropagation(); actions.updateCue(cue.id, { color: e.target.value }); }}
+                style={{ width: '12px', height: '12px', padding: 0, border: 'none', background: 'transparent', position: 'absolute', opacity: 0, pointerEvents: 'none' }}
+                tabIndex={-1}
+                aria-label="Clip color"
+            />
             <button
                 className={`timeline-clip-mute${cue.muted ? ' active' : ''}`}
                 title={cue.muted ? 'Show clip (H)' : 'Hide clip (H)'}
@@ -210,13 +233,14 @@ const TimelineBlock = ({
                     }
                 </svg>
             </button>
+            </div>
             <div
                 className="timeline-block-handle left"
-                onPointerDown={(e) => startDrag(e, 'resize-start')}
+                onPointerDown={(e) => { e.stopPropagation(); startDrag(e, 'resize-start'); }}
             />
             <div
                 className="timeline-block-handle right"
-                onPointerDown={(e) => startDrag(e, 'resize-end')}
+                onPointerDown={(e) => { e.stopPropagation(); startDrag(e, 'resize-end'); }}
             />
         </div>
     );

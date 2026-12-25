@@ -79,18 +79,48 @@ export function parseOutputSettingsFile(data) {
  * @param {object} imported  parsed settings map
  * @param {string[]} detectedIds  ids of outputs currently discovered
  */
-export function matchOutputs(imported, detectedIds) {
-    const detected = new Set((detectedIds || []).map(String));
+export function matchOutputs(imported, detectedIds, detectedOutputs = []) {
+    const ids = (detectedIds || []).map(String);
+    const detected = new Set(ids);
+    const outs = Array.isArray(detectedOutputs) ? detectedOutputs : [];
     const matched = {};
     const unmatched = [];
 
+    const norm = (s) => String(s ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const outId = (o, i) => String(o.id ?? ids[i] ?? '');
+    const outName = (o) => norm(o.displayName || o.name || o.dacName || o.hostName || o.label || '');
+    const outChName = (o) => norm(o.channelName || o.chName || '');
+    const outCh = (o) => Number(o.channel ?? o.serviceID ?? 0);
+    const savedNameFromKey = (key, settings) => norm(settings?.name || key);
+
     for (const [key, settings] of Object.entries(imported || {})) {
         if (!settings || typeof settings !== 'object') continue;
-        if (!detected.has(key)) {
-            unmatched.push(key);
+        // 1) exact current key match (unchanged network)
+        if (detected.has(key)) { matched[key] = settings; continue; }
+
+        // 2) relocate: match DAC name + channel name/id, not IP. (Point #5)
+        const savedName = savedNameFromKey(key, settings);
+        const savedChName = norm(settings?.name || '');
+        const keyIdx = key.lastIndexOf(':');
+        const savedCh = Number(key.slice(keyIdx + 1));
+        let best = null; let bestScore = -1;
+        for (let i = 0; i < outs.length; i++) {
+            const o = outs[i];
+            let score = 0;
+            if (outName(o) && savedName && outName(o) === savedName) score += 1;
+            if (savedChName && (outChName(o) === savedChName || outName(o).includes(savedChName))) score += 2;
+            if (Number.isFinite(savedCh) && outCh(o) === savedCh) score += 1;
+            // output-name setting 'name' often stores channel name
+            if (norm(o.name || '') && savedChName && norm(o.name) === savedChName) score += 1;
+            if (score > bestScore) { best = o; bestScore = score; }
+        }
+        const targetId = best ? outId(best, outs.indexOf(best)) : '';
+        if (best && targetId && detected.has(targetId) && bestScore >= 1) {
+            matched[targetId] = settings;
             continue;
         }
-        matched[key] = settings;
+
+        unmatched.push(key);
     }
 
     return { matched, unmatched };

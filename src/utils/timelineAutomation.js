@@ -1,5 +1,6 @@
 import { effectDefinitions } from './effectDefinitions';
 import { generatorDefinitions } from './generatorDefinitions';
+import { hexToHsv } from './timelineClipColor';
 
 /**
  * Timeline automation: Bezier keyframe evaluation + scalar transforms applied
@@ -123,12 +124,12 @@ export function automationClipAt(lane, time) {
 }
 
 /** Evaluate an automation clip/entity's curve at a GLOBAL `time` (clip keyframes are clip-relative). */
-export function evaluateClipAt(clip, time, dflt) {
+export function evaluateClipAt(clip, time, dflt, range = null) {
     if (!clip) return dflt;
     const start = clip.startTime ?? 0;
     const duration = clip.duration ?? Infinity;
     if (time < start || time >= start + duration) return dflt;
-    return evaluateKeyframes(clip.keyframes, time - start, dflt);
+    return evaluateKeyframes(clip.keyframes, time - start, dflt, range || getAutomationRange(clip));
 }
 
 /**
@@ -149,24 +150,43 @@ export function evaluateLaneForEffect(lane, time) {
 /**
  * Build the ordered effects array for a channel from its lanes at `time`.
  * Each lane contributes its ACTIVE automation clip, which carries its own
- * `effectId`/`paramId` and per-clip static `values`. Clips that share an effect
- * id are merged into one effect instance whose params carry every automated
- * value plus each clip's own static settings; non-automated params keep the
- * effect's registered defaults (overlaid by the clip's `values`). instanceId is
- * per-channel-plus-effect so stateful effects (delay/chase history, continuous
- * phase) never leak across channels.
+ * `effectId`/`paramId` and per-clip static `values`. Each active clip is a
+ * separate effect instance so stacking multiple effects of the same type works
+ * (e.g. two chase effects, or two color effects). instanceId is per-channel +
+ * clip/lane identity so stateful effects (delay/chase history, continuous
+ * phase) never leak across channels or across stacked instances.
  */
 export function buildChannelEffects(lanes = [], time, channelId = '') {
-    const byEffect = new Map();
+    // First pass: detect if same effect type has multiple distinct real clips
+    // active at once (intentional stacking, issue #33). Only split when those
+    // clips drive the SAME parameter (or both static-only) so they override as
+    // separate instances. If they drive DIFFERENT parameters (e.g. color hue on
+    // one track, brightness on another), merge into one effect instance so each
+    // param is controlled individually without resetting the others to defaults.
+    const active = [];
     for (const lane of lanes || []) {
         const clip = automationClipAt(lane, time);
         if (!clip || !clip.effectId) continue;
+        active.push({ lane, clip });
+    }
+    const realIdsByEffectParam = new Map();
+    for (const { clip } of active) {
+        if (!clip.id) continue;
+        const ctrl = getLaneParam(clip);
+        const paramKey = ctrl ? `p:${clip.paramId}` : 'static';
+        let byParam = realIdsByEffectParam.get(clip.effectId);
+        if (!byParam) { byParam = new Map(); realIdsByEffectParam.set(clip.effectId, byParam); }
+        let ids = byParam.get(paramKey);
+        if (!ids) { ids = new Set(); byParam.set(paramKey, ids); }
+        ids.add(clip.id);
+    }
+
+    const byEffect = new Map();
+    for (const { lane, clip } of active) {
         const ctrl = getLaneParam(clip);
         // A curve can only drive a continuous 'range' param. An effect whose
         // params are all static (Invert's checkboxes) has no range param at
         // all, so the clip drives it through its own stored values instead.
-        // Without this the effect was dropped on the floor: the Inspector
-        // showed working checkboxes that never reached the laser.
         const def = getLaneEffectDef(clip);
         const staticIds = ((def && def.paramControls) || [])
             .filter((c) => c.type !== 'range')
@@ -175,18 +195,22 @@ export function buildChannelEffects(lanes = [], time, channelId = '') {
             const carried = staticIds.filter((id) => clip.values && clip.values[id] !== undefined);
             if (!carried.length) continue; // nothing static to apply
         }
-        let eff = byEffect.get(clip.effectId);
+        const paramKey = ctrl ? `p:${clip.paramId}` : 'static';
+        const sameParamIds = realIdsByEffectParam.get(clip.effectId)?.get(paramKey);
+        const stacked = (sameParamIds?.size || 0) > 1;
+        const key = stacked ? `clip:${clip.id || lane.id}` : `effect:${clip.effectId}`;
+        let eff = byEffect.get(key);
         if (!eff) {
             eff = {
                 id: clip.effectId,
-                instanceId: `auto.${channelId || ''}.${clip.effectId}`,
+                instanceId: stacked
+                    ? `auto.${channelId || ''}.${clip.effectId}.${clip.id || lane.id}`
+                    : `auto.${channelId || ''}.${clip.effectId}`,
                 params: { ...(def?.defaultParams || {}), ...(clip.values || {}) },
             };
-            byEffect.set(clip.effectId, eff);
+            byEffect.set(key, eff);
         } else {
-            // A second clip for the same effect contributes its own static
-            // settings. Only the non-range params: a range param's stored
-            // value is the curve's business, not the clip's.
+            // Same logical instance: merge static settings / params.
             for (const id of staticIds) {
                 if (clip.values && clip.values[id] !== undefined) eff.params[id] = clip.values[id];
             }
@@ -239,7 +263,7 @@ export function collectCueOverridableEffects(lanes = []) {
  * fresh default-param instance is created for them here. When nothing applies
  * the array is returned as-is.
  */
-export function applyCueEffectOverrides(effects = [], overrides = {}) {
+export function applyCueEffectOverrides(effects = [], overrides = {}, curveDrivenParams = null) {
     if (!overrides || Object.keys(overrides).length === 0) return effects;
     let changed = false;
     const out = [...effects];
@@ -247,26 +271,55 @@ export function applyCueEffectOverrides(effects = [], overrides = {}) {
         const def = effectDefinitions.find((d) => d.id === effId);
         const set = overrides[effId];
         if (!def || !set || typeof set !== 'object') continue;
-        let idx = out.findIndex((e) => e.id === effId);
-        if (idx === -1) {
+        const indices = [];
+        for (let i = 0; i < out.length; i++) {
+            if (out[i].id === effId) indices.push(i);
+        }
+        // A per-clip colour override only recolours an ACTIVE Color effect. It
+        // must never invent a full-cue default-red Color effect outside the
+        // automation clip's time window — that painted the generator's whole
+        // clip red and hid the generator's own colour sliders/picker.
+        if (effId === 'color' && indices.length === 0) continue;
+        if (indices.length === 0) {
             out.push({ id: effId, instanceId: `override.${effId}`, params: { ...(def.defaultParams || {}) } });
-            idx = out.length - 1;
+            indices.push(out.length - 1);
             changed = true;
         }
-        let target = out[idx];
-        let effOut = null;
-        for (const paramId of Object.keys(set)) {
-            const ctrl = (def.paramControls || []).find((c) => c.id === paramId);
-            if (!ctrl || ctrl.type === 'range') continue;
-            if (target.params[paramId] !== set[paramId]) {
-                if (!effOut) {
-                    effOut = { ...target, params: { ...(target.params || {}) } };
-                    changed = true;
+        // applyColor() prefers HSV over hex, so a colour-picker override must
+        // also sync hue/saturation/brightness onto the active effect instance.
+        const colorHsv = effId === 'color' && typeof set.color === 'string' ? hexToHsv(set.color) : null;
+        for (const idx of indices) {
+            let target = out[idx];
+            let effOut = null;
+            const applyParam = (paramId, value) => {
+                if (target.params[paramId] !== value) {
+                    if (!effOut) {
+                        effOut = { ...target, params: { ...(target.params || {}) } };
+                        changed = true;
+                    }
+                    effOut.params[paramId] = value;
                 }
-                effOut.params[paramId] = set[paramId];
+            };
+            for (const paramId of Object.keys(set)) {
+                const ctrl = (def.paramControls || []).find((c) => c.id === paramId);
+                if (!ctrl || ctrl.type === 'range') continue;
+                applyParam(paramId, set[paramId]);
             }
+            if (colorHsv) {
+                // Automation curves always win over a legacy static `color`
+                // override's derived HSV — otherwise a hue/saturation/brightness
+                // curve on the Color effect appeared to do nothing.
+                for (const [hsvKey, hsvVal] of [
+                    ['hue', colorHsv.h],
+                    ['saturation', colorHsv.s],
+                    ['brightness', colorHsv.v],
+                ]) {
+                    if (curveDrivenParams && curveDrivenParams.has(hsvKey)) continue;
+                    applyParam(hsvKey, hsvVal);
+                }
+            }
+            if (effOut) out[idx] = effOut;
         }
-        if (effOut) out[idx] = effOut;
     }
     return changed ? out : (out.length === effects.length ? effects : out);
 }
@@ -351,6 +404,26 @@ export function resolveEasing(easing) {
     return null;
 }
 
+const LEGACY_RANGES = {
+    GEOMETRY_SCALE: { min: 0, max: 2 },
+    GEOMETRY_ROTATION: { min: -180, max: 180 },
+    GEOMETRY_TRANSLATION_X: { min: -1, max: 1 },
+    GEOMETRY_TRANSLATION_Y: { min: -1, max: 1 },
+    COLOR_MAX_BRIGHTNESS: { min: 0, max: 2 },
+    COLOR_RED: { min: 0, max: 2 },
+    COLOR_GREEN: { min: 0, max: 2 },
+    COLOR_BLUE: { min: 0, max: 2 },
+};
+
+export function getAutomationRange(laneOrClip) {
+    const gen = getLaneGenParam(laneOrClip);
+    if (gen) return { min: gen.min ?? 0, max: gen.max ?? 1 };
+    const ctrl = getLaneParam(laneOrClip);
+    if (ctrl) return { min: ctrl.min ?? 0, max: ctrl.max ?? 2 };
+    const target = laneOrClip?.targetProperty;
+    return LEGACY_RANGES[target] || { min: 0, max: 2 };
+}
+
 function cubicPoint(t, p0, p1, p2, p3, axis) {
     const mt = 1 - t;
     const mt2 = mt * mt;
@@ -417,7 +490,7 @@ export function clampNumber(v, lo, hi) {
  * Priority: tension (FL-studio drag handle) overrides any preset `easing`,
  * which overrides the raw handleIn/handleOut pairs.
  */
-function segmentControlPoints(a, b) {
+function segmentControlPoints(a, b, range = null) {
     const dt = b.time - a.time;
     const dv = b.value - a.value;
 
@@ -428,7 +501,17 @@ function segmentControlPoints(a, b) {
     // curve is monotonic and truly bows (a mirrored-identical pair cancels out
     // and would leave a straight line).
     if (typeof a?.tension === 'number' && isFinite(a.tension)) {
-        const t = clampNumber(a.tension, -1, 1);
+        let t = clampNumber(a.tension, -1, 1);
+        // Keep the visual bow inside the clip/value window. As endpoints move
+        // toward a range edge, scale tension down so the handle/curve stays in
+        // bounds (at the edge the effective bow becomes 0).
+        if (range && Number.isFinite(range.min) && Number.isFinite(range.max) && range.max > range.min) {
+            const vSpan = range.max - range.min;
+            const linearMidV = (a.value + b.value) / 2;
+            const maxUp = (range.max - linearMidV) / (vSpan / 2);
+            const maxDown = (linearMidV - range.min) / (vSpan / 2);
+            t = clampNumber(t, -maxDown, maxUp);
+        }
         const yOut = (1 / 3) + t * (1 / 3); // 0..2/3: elevation of the outgoing control point
         const yIn = (1 / 3) - t * (1 / 3);  // 0..2/3: opposite pull on the incoming side
         return {
@@ -464,7 +547,7 @@ function segmentControlPoints(a, b) {
  * - Before/after ends -> first/last keyframe value
  * - Otherwise Bezier/linear interpolation between the bracketing keyframes
  */
-export function evaluateKeyframes(keyframes, time, defaultValue = 1) {
+export function evaluateKeyframes(keyframes, time, defaultValue = 1, range = null) {
     if (!Array.isArray(keyframes) || keyframes.length === 0) return defaultValue;
     const sorted = [...keyframes].sort((x, y) => x.time - y.time);
     if (time <= sorted[0].time) return sorted[0].value;
@@ -479,7 +562,7 @@ export function evaluateKeyframes(keyframes, time, defaultValue = 1) {
             if (a?.easing === 'hold') {
                 return time < b.time ? a.value : b.value;
             }
-            const segment = segmentControlPoints(a, b);
+            const segment = segmentControlPoints(a, b, range);
             const sameValue = Math.abs(b.value - a.value) < 1e-9;
             if (sameValue && Math.abs(b.time - a.time) < 1e-9) return b.value;
             return solveBezierValue(time, a, segment, b);

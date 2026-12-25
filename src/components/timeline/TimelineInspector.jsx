@@ -5,7 +5,7 @@ import getRelativePath from '../../utils/pathUtils';
 import { formatTimecode } from '../../utils/timelineTime';
 import { generatorDefinitions } from '../../utils/generatorDefinitions';
 import { effectDefinitions } from '../../utils/effectDefinitions';
-import { cueColorOrDefault } from '../../utils/timelineClipColor';
+import { cueColorOrDefault, hexToHsv, effectSolidColor, parseHex, rgbToHex } from '../../utils/timelineClipColor';
 import {
     getLaneParam,
     getLaneGenParam,
@@ -32,10 +32,9 @@ const ClipColorField = ({
     const list = Array.isArray(cues) ? cues.filter(Boolean) : [cues].filter(Boolean);
     if (list.length === 0) return null;
 
-    const allSame = list.every((c) => (c.color || null) === (list[0].color || null));
-    // Mixed / unset selections fall back to the cue-type default so the
-    // <input type="color"> always has a valid value to show.
-    const shown = allSame ? cueColorOrDefault(list[0]) : cueColorOrDefault(list[0]);
+    // Unset / mixed selections fall back to the cue-type default (ILDA blue,
+    // generator amber) so the picker reflects the colour the block actually shows.
+    const shown = cueColorOrDefault(list[0]);
     const hasCustom = list.some((c) => !!c.color);
 
     return (
@@ -119,6 +118,25 @@ const GeneratorParams = ({ cue }) => {
             <div className="timeline-inspector-hint">
                 Drag <span className="timeline-gen-drag">✥</span> onto an automation lane to animate that param.
             </div>
+            {/* Quick picker for the shape's point colour, linked to the R/G/B
+                sliders below for precise/automated colour control. Independent
+                of the clip's track-block colour (cue.color), which is display-only. */}
+            <label className="timeline-field" title={t('ui.shape_point_colour')}>
+                <span>{t('ui.shape_point_colour')}</span>
+                <input
+                    type="color"
+                    value={rgbToHex(
+                        params.r ?? def.defaultParams.r,
+                        params.g ?? def.defaultParams.g,
+                        params.b ?? def.defaultParams.b,
+                    )}
+                    onChange={(e) => {
+                        const rgb = parseHex(e.target.value);
+                        if (rgb) actions.updateCue(cue.id, { generatorParams: { ...params, r: rgb[0], g: rgb[1], b: rgb[2] } });
+                    }}
+                    aria-label={t('ui.shape_point_colour')}
+                />
+            </label>
             {def.paramControls.map((ctrl) => {
                 const visible = ctrl.condition ? ctrl.condition(params) : true;
                 if (!visible) return null;
@@ -234,15 +252,15 @@ const CueEffectToggles = ({ cues }) => {
     ])];
     if (effectIds.length === 0) return null;
 
-    const setParam = (effectId, paramId, value) => {
-        // Applied to every selected clip; each keeps the overrides it already
-        // had and only this one value changes.
+    const setParams = (effectId, patch) => {
+        // Applied to every selected clip; each keeps the overrides it already had.
         for (const c of list) {
             const cur = c.effectOverrides || {};
-            const next = { ...cur, [effectId]: { ...(cur[effectId] || {}), [paramId]: value } };
+            const next = { ...cur, [effectId]: { ...(cur[effectId] || {}), ...patch } };
             actions.updateCue(c.id, { effectOverrides: next });
         }
     };
+    const setParam = (effectId, paramId, value) => setParams(effectId, { [paramId]: value });
 
     const rows = [];
     for (const effectId of effectIds) {
@@ -281,8 +299,16 @@ const CueEffectToggles = ({ cues }) => {
                         <label className="timeline-field">
                             <input
                                 type="color"
-                                value={typeof val === 'string' ? val : '#ffffff'}
-                                onChange={(e) => setParam(effectId, ctrl.id, e.target.value)}
+                                value={effectId === 'color' && ctrl.id === 'color' ? effectSolidColor(resolved) : (typeof val === 'string' ? val : '#ffffff')}
+                                onChange={(e) => {
+                                    const hex = e.target.value;
+                                    if (effectId === 'color' && ctrl.id === 'color') {
+                                        const hsv = hexToHsv(hex);
+                                        setParams(effectId, { color: hex, hue: hsv.h, saturation: hsv.s, brightness: hsv.v });
+                                    } else {
+                                        setParam(effectId, ctrl.id, hex);
+                                    }
+                                }}
                             />
                         </label>
                     ) : (
@@ -294,6 +320,37 @@ const CueEffectToggles = ({ cues }) => {
                             />
                         </label>
                     )}
+                </div>
+            );
+        }
+
+        // Palette colors are stored as an array, not as a paramControl ? render a
+        // small picker grid when the color effect is in palette mode.
+        if (effectId === 'color' && resolved.mode === 'palette') {
+            const paletteColors = Array.isArray(resolved.paletteColors) ? resolved.paletteColors : ['#ff0000', '#00ff00', '#0000ff', '#ffff00'];
+            const paletteSize = Math.max(2, Math.min(16, Number(resolved.paletteSize) || paletteColors.length || 4));
+            rows.push(
+                <div key={`${effectId}.paletteColors`} className="timeline-cue-effect-row">
+                    <div className="timeline-inspector-hint timeline-cue-effect-row-head">
+                        <b>{def.name}</b> ? Palette
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
+                        {Array.from({ length: paletteSize }).map((_, i) => (
+                            <input
+                                key={i}
+                                type="color"
+                                value={typeof paletteColors[i] === 'string' ? paletteColors[i] : '#ffffff'}
+                                onChange={(e) => {
+                                    const next = [...paletteColors];
+                                    while (next.length < paletteSize) next.push('#ffffff');
+                                    next[i] = e.target.value;
+                                    setParams(effectId, { paletteColors: next });
+                                }}
+                                style={{ width: 24, height: 24, padding: 0, border: '1px solid #444', background: 'none', cursor: 'pointer' }}
+                                title={`Color ${i + 1}`}
+                            />
+                        ))}
+                    </div>
                 </div>
             );
         }
@@ -341,7 +398,7 @@ const AutoClipPanel = ({ lane, clip, playheadSec }) => {
     const setValue = (pid, v) => update({ values: { ...values, [pid]: v } });
     const setCurveParam = (pid) => update(isGen ? { genParamId: pid } : { paramId: pid });
 
-    const rangeControls = ((defObj && defObj.paramControls) || []).filter((c) => c.type === 'range');
+    const rangeControls = ((defObj && defObj.paramControls) || []).filter((c) => c.type === 'range' && (!c.showIf || showIfHolds(c.showIf, resolved)));
     const controls = ((defObj && defObj.paramControls) || []).filter((c) => !c.showIf || showIfHolds(c.showIf, resolved));
     const curveValue = automated ? evaluateClipAt(clip, playheadSec ?? 0, laneDefaultValue(clip)) : 0;
 
@@ -389,13 +446,25 @@ const AutoClipPanel = ({ lane, clip, playheadSec }) => {
             );
         }
         if (c.type === 'color') {
+            const defParams = defObj?.defaultParams || {};
+            const shown = (defObj?.id === 'color' && c.id === 'color')
+                ? effectSolidColor({ ...defParams, ...values })
+                : (typeof val === 'string' ? val : '#ffffff');
             return (
                 <label key={c.id} className="timeline-field">
                     <span>{c.label}</span>
                     <input
                         type="color"
-                        value={typeof val === 'string' ? val : '#ffffff'}
-                        onChange={(e) => setValue(c.id, e.target.value)}
+                        value={shown}
+                        onChange={(e) => {
+                            const hex = e.target.value;
+                            if (defObj?.id === 'color' && c.id === 'color') {
+                                const hsv = hexToHsv(hex);
+                                update({ values: { ...values, color: hex, hue: hsv.h, saturation: hsv.s, brightness: hsv.v } });
+                                return;
+                            }
+                            setValue(c.id, hex);
+                        }}
                     />
                 </label>
             );
@@ -464,6 +533,33 @@ const AutoClipPanel = ({ lane, clip, playheadSec }) => {
                         }
                         return renderControl(c);
                     })}
+
+                    {(defObj?.id === 'color' && resolved.mode === 'palette') && (() => {
+                        const paletteColors = Array.isArray(resolved.paletteColors) ? resolved.paletteColors : ['#ff0000', '#00ff00', '#0000ff', '#ffff00'];
+                        const paletteSize = Math.max(2, Math.min(16, Number(resolved.paletteSize) || paletteColors.length || 4));
+                        return (
+                            <div className="timeline-field">
+                                <span>Palette</span>
+                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
+                                    {Array.from({ length: paletteSize }).map((_, i) => (
+                                        <input
+                                            key={i}
+                                            type="color"
+                                            value={typeof paletteColors[i] === 'string' ? paletteColors[i] : '#ffffff'}
+                                            onChange={(e) => {
+                                                const next = [...paletteColors];
+                                                while (next.length < paletteSize) next.push('#ffffff');
+                                                next[i] = e.target.value;
+                                                setValue('paletteColors', next);
+                                            }}
+                                            style={{ width: 24, height: 24, padding: 0, border: '1px solid #444', background: 'none', cursor: 'pointer' }}
+                                            title={`Color ${i + 1}`}
+                                        />
+                                    ))}
+                                </div>
+                            </div>
+                        );
+                    })()}
                 </>
             ) : (
                 <div className="timeline-inspector-hint">
@@ -521,7 +617,7 @@ const AutomationLaneInfo = ({ lane }) => {
     );
 };
 
-const TimelineInspector = ({ onSeek, previewFrame, getCompiledFrame, playheadSec }) => {
+const TimelineInspector = ({ onSeek, previewFrame, getCompiledFrame, playheadSec, previewChannelId = null }) => {
     const { state, actions, dacOutputSettings, updateDacOutputSetting } = useTimeline();
     const { t } = useTranslation();
     const selectedIds = state.settings.selectedCueIds || [];
@@ -623,7 +719,7 @@ const TimelineInspector = ({ onSeek, previewFrame, getCompiledFrame, playheadSec
     return (
         <div className="timeline-inspector">
             <h3>{t('ui.inspector')}</h3>
-            {previewFrame && <TimelinePreview previewFrame={previewFrame} getCompiledFrame={getCompiledFrame} playheadSec={playheadSec} />}
+            {previewFrame && <TimelinePreview previewFrame={previewFrame} getCompiledFrame={getCompiledFrame} playheadSec={playheadSec} previewChannelId={previewChannelId} />}
 
             {multiAutoClips ? (
                 <div className="timeline-inspector-section timeline-multi-summary">

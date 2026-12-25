@@ -9,9 +9,11 @@ permissions:
   contents: write
 
 jobs:
-  build-and-release:
-    runs-on: windows-2022
-
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      current_version: ${{ steps.check_version.outputs.current_version }}
+      version_changed: ${{ steps.check_version.outputs.version_changed }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -22,7 +24,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: 'npm'
 
       - name: Check if final version changed
         id: check_version
@@ -62,9 +63,53 @@ jobs:
             echo "current_version=$CURRENT_VERSION" >> $GITHUB_OUTPUT
           fi
 
-      - name: Install dependencies & build native addons
-        if: steps.check_version.outputs.version_changed == 'true'
-        shell: pwsh
+  build:
+    needs: version
+    if: needs.version.outputs.version_changed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            build_cmd: npm run build:win
+            artifact_glob: |
+              release/*.exe
+              release/*.blockmap
+              release/latest.yml
+          - os: macos-latest
+            build_cmd: npx vite build && npx electron-builder --mac --arm64 --publish never
+            artifact_glob: |
+              release/*.dmg
+              release/*.zip
+              release/*.blockmap
+              release/latest-mac.yml
+          - os: ubuntu-22.04
+            build_cmd: npm run build:linux
+            artifact_glob: |
+              release/*.AppImage
+              release/*.blockmap
+              release/latest-linux.yml
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake python3 libasound2-dev libusb-1.0-0-dev libudev-dev libopenjp2-tools
+
+      - name: Install dependencies & rebuild native addons
+        shell: bash
         run: |
           npm ci --ignore-scripts
           npm run patches
@@ -72,21 +117,41 @@ jobs:
           npm run build-native
 
       - name: Build application
-        if: steps.check_version.outputs.version_changed == 'true'
-        run: npm run build
+        shell: bash
+        run: ${{ matrix.build_cmd || format('npm run {0}', matrix.build_script) }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.os }}
+          path: ${{ matrix.artifact_glob }}
+          if-no-files-found: warn
+
+  release:
+    needs: [version, build]
+    if: needs.version.outputs.version_changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -la release-assets
 
       - name: Create GitHub Release
-        if: steps.check_version.outputs.version_changed == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ steps.check_version.outputs.current_version }}
-          name: TrueLazer v${{ steps.check_version.outputs.current_version }}
+          tag_name: v${{ needs.version.outputs.current_version }}
+          name: TrueLazer v${{ needs.version.outputs.current_version }}
           draft: false
           prerelease: false
-          files: |
-            release/*.exe
-            release/*.blockmap
-            release/latest.yml
+          files: release-assets/*
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

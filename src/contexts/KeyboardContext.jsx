@@ -76,7 +76,11 @@ export const KeyboardProvider = ({ children, onCommand, enabled = false }) => {
       }
 
       Object.entries(mappings).forEach(([controlId, mapping]) => {
-        if (e.code === mapping.key || e.code === mapping.code || (mapping && mapping.keyValue && e.key === mapping.keyValue)) {
+        const code = mapping?.code || mapping?.key;
+        const hasCode = typeof code === 'string' && code.length > 0;
+        const codeMatch = hasCode && e.code === code;
+        const keyMatch = !hasCode && mapping?.keyValue && e.key === mapping.keyValue;
+        if (codeMatch || keyMatch) {
           e.preventDefault();
           if (onCommandRef.current) {
             onCommandRef.current(controlId, 1, 1, 'keydown');
@@ -95,7 +99,11 @@ export const KeyboardProvider = ({ children, onCommand, enabled = false }) => {
       }
 
       Object.entries(mappings).forEach(([controlId, mapping]) => {
-        if (e.code === mapping.key || e.code === mapping.code || (mapping && mapping.keyValue && e.key === mapping.keyValue)) {
+        const code = mapping?.code || mapping?.key;
+        const hasCode = typeof code === 'string' && code.length > 0;
+        const codeMatch = hasCode && e.code === code;
+        const keyMatch = !hasCode && mapping?.keyValue && e.key === mapping.keyValue;
+        if (codeMatch || keyMatch) {
           e.preventDefault();
           if (onCommandRef.current) {
             onCommandRef.current(controlId, 0, 1, 'keyup');

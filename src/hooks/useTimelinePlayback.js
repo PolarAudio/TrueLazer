@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTimeline, getTimelineDuration, getChannelOutputs, isChannelAudible } from '../contexts/TimelineContext';
 import { useIldaParserWorker } from '../contexts/IldaParserWorkerContext';
 import { useAudio } from '../contexts/AudioContext.jsx';
-import { applyLanesToPoints, buildChannelEffects, buildGeneratorOverrides, applyCueEffectOverrides } from '../utils/timelineAutomation';
+import { applyLanesToPoints, buildChannelEffects, buildGeneratorOverrides, applyCueEffectOverrides, automationClipAt } from '../utils/timelineAutomation';
 import { applyEffects, applyOutputProcessingWithDwell } from '../utils/effects';
 import { mergeSourceFrames, composeChannelFrame, MERGE_MODE, BLEND, trimTrailingBlanks, hasLitPoints } from '../utils/layerMerge';
 import { optimizePoints } from '../utils/optimizer';
@@ -167,11 +167,22 @@ const EXT_PARK_EPS = 0.003;  // once this close to the parked sample, hold hard
 // Trim" resizing crops this window so the clip keeps its file frame rate, and
 // the warmer/buildCueFrame only ever request frames inside it.
 function ildaFrameWindow(cue) {
-    const total = Math.max(1, (cue && cue.totalFrames) || 0);
-    const start = Math.max(0, Math.min(Math.floor((cue && cue.frameStart) || 0), total - 1));
-    const end = cue && cue.frameCount != null && cue.frameCount > 0
+    const realTotal = (cue && cue.totalFrames) || 0;
+    const total = Math.max(1, realTotal);
+    let start = Math.max(0, Math.min(Math.floor((cue && cue.frameStart) || 0), total - 1));
+    let end = cue && cue.frameCount != null && cue.frameCount > 0
         ? Math.min(start + Math.floor(cue.frameCount), total)
         : total;
+    // Ratio-based trim fallback when absolute frame indices are missing/mismatched.
+    // Only apply when real totalFrames is known; otherwise keep full window.
+    if (realTotal > 0 && cue && Number.isFinite(cue.trimStartRatio) && Number.isFinite(cue.trimDurationRatio)) {
+        const rStart = Math.max(0, Math.min(total - 1, Math.round(total * cue.trimStartRatio)));
+        const rEnd = Math.max(rStart + 1, Math.min(total, rStart + Math.round(total * cue.trimDurationRatio)));
+        const absStart = Math.floor(cue.frameStart || 0);
+        const absCount = (cue.frameCount != null && cue.frameCount > 0) ? Math.floor(cue.frameCount) : 0;
+        const absLooksWrong = absCount <= 0 || absStart >= total || (absStart + absCount) > total * 1.01;
+        if (absLooksWrong) { start = rStart; end = rEnd; }
+    }
     const count = Math.max(1, end - start);
     return { start, end, count, total };
 }
@@ -373,6 +384,7 @@ export function useTimelinePlayback() {
     // reload must re-parse once and then every cue pointing at the file reuses
     // the live handle.
     const fileWorkerIdRef = useRef(new Map()); // filePath -> workerId
+    const fileTotalFramesRef = useRef(new Map()); // filePath -> totalFrames
 
     // Collect unique DAC endpoints from routed channels so we can open/close
     // the wired connections and start/stop the main-process send loop.
@@ -430,6 +442,7 @@ export function useTimelinePlayback() {
             if (!d) return;
             if (d.type === 'parse-ilda' && d.success) {
                 fileWorkerIdRef.current.set(d.filePath, d.workerId);
+                if (d.totalFrames > 0) fileTotalFramesRef.current.set(d.filePath, d.totalFrames);
                 // A successful parse clears the pending/retry bookkeeping.
                 parsingSentRef.current.delete(d.filePath);
                 parsingSentAtRef.current.delete(d.filePath);
@@ -437,19 +450,17 @@ export function useTimelinePlayback() {
                 // Adopt the fresh session handle for EVERY cue on this file
                 // (originals, pasted duplicates, and reopened projects).
                 for (const c of Object.values(stateRef.current.cues)) {
-                    if (c.type === 'ILDA' && c.filePath === d.filePath && c.workerId !== d.workerId) {
-                        const totalFrames = d.totalFrames || c.totalFrames || 0;
-                        actions.updateCue(c.id, {
-                            workerId: d.workerId,
-                            totalFrames,
-                            // Freshly imported clips carry duration 0 ("auto"):
-                            // size them to the frame count at the timeline's
-                            // frame rate so a 30-frame file gets 1s, not 10s.
-                            // A user-edited length (>0) is never overwritten.
-                            duration: c.duration === 0 && totalFrames > 0
-                                ? Math.max(0.1, totalFrames / (stateRef.current.settings.fps || 30))
-                                : c.duration,
-                        }, true);
+                    if (c.type === 'ILDA' && c.filePath === d.filePath) {
+                        const totalFrames = d.totalFrames || c.totalFrames || fileTotalFramesRef.current.get(d.filePath) || 0;
+                        const next = {};
+                        if (c.workerId !== d.workerId) next.workerId = d.workerId;
+                        if (totalFrames > 0 && (c.totalFrames || 0) !== totalFrames) next.totalFrames = totalFrames;
+                        if (c.duration === 0 && totalFrames > 0) {
+                            next.duration = Math.max(0.1, totalFrames / (stateRef.current.settings.fps || 30));
+                        }
+                        if (Object.keys(next).length > 0) {
+                            actions.updateCue(c.id, next, true);
+                        }
                     }
                 }
                 return;
@@ -487,6 +498,21 @@ export function useTimelinePlayback() {
                 // The worker reports the file's REAL frame count when a get-frame
                 // lands out of bounds. A persisted cue.totalFrames can lie (older
                 // saves, stale pastes), and the renderer keeps requesting the
+                // ever-growing index - logging errors every frame. Clamp every
+                // cue on that workerId so the warmer/buildCueFrame stop walking
+                // past the end of the file.
+                const n = Math.max(1, d.totalFrames || 0);
+                for (const c of Object.values(stateRef.current.cues)) {
+                    if (c.type === 'ILDA' && c.workerId === d.workerId) {
+                        if (c.filePath) fileTotalFramesRef.current.set(c.filePath, n);
+                        if ((c.totalFrames || 0) !== n) actions.updateCue(c.id, { totalFrames: n });
+                    }
+                }
+                return;
+            }if (d.type === 'frame-count' && d.workerId != null) {
+                // The worker reports the file's REAL frame count when a get-frame
+                // lands out of bounds. A persisted cue.totalFrames can lie (older
+                // saves, stale pastes), and the renderer keeps requesting the
                 // ever-growing index — logging errors every frame. Clamp every
                 // cue on that workerId so the warmer/buildCueFrame stop walking
                 // past the end of the file.
@@ -514,11 +540,16 @@ export function useTimelinePlayback() {
             if (cue.type !== 'ILDA' || !cue.filePath) continue;
             const live = fileWorkerIdRef.current.get(cue.filePath);
             if (live) {
-                if (cue.workerId !== live) {
-                    actions.updateCue(cue.id, {
-                        workerId: live,
-                        totalFrames: cue.totalFrames || 0,
-                    });
+                const knownTotalFrames = fileTotalFramesRef.current.get(cue.filePath) || 0;
+                const sibling = Object.values(state.cues).find((other) => other.id !== cue.id && other.filePath === cue.filePath && (other.totalFrames || 0) > 0);
+                const totalFrames = cue.totalFrames || knownTotalFrames || (sibling ? sibling.totalFrames : 0) || 0;
+                const next = {};
+                if (cue.workerId !== live) next.workerId = live;
+                if (totalFrames > 0 && (cue.totalFrames || 0) !== totalFrames) next.totalFrames = totalFrames;
+                if (cue.duration === 0 && totalFrames > 0) next.duration = Math.max(0.1, totalFrames / (stateRef.current.settings.fps || 30));
+                if (Object.keys(next).length > 0) {
+                    console.log('[TL][parse-bind] adopting live worker', { cueId: cue.id, filePath: cue.filePath, next, totalFrames, knownTotalFrames, siblingTotalFrames: sibling?.totalFrames || 0, cueTotalFrames: cue.totalFrames, cueDuration: cue.duration });
+                    actions.updateCue(cue.id, next);
                 }
                 continue;
             }
@@ -606,14 +637,15 @@ export function useTimelinePlayback() {
                 const { start, end, count } = ildaFrameWindow(pick);
                 const interval = pick.totalFrames ? pick.duration / Math.max(1, count) : 1 / fps;
                 const rel = t - pick.startTime;
-                let idx = Math.floor(rel / Math.max(1e-4, interval));
+                let rawIdx = Math.floor(rel / Math.max(1e-4, interval));
+                let idx;
                 if (pick.isLooping) {
-                    idx = start + (((idx - start) % count) + count) % count;
+                    idx = start + (((rawIdx % count) + count) % count);
                 } else {
-                    idx = Math.max(start, Math.min(idx, end - 1));
+                    idx = Math.max(start, Math.min(start + rawIdx, end - 1));
                 }
                 for (let k = 0; k < ILDA_PREFETCH_FRAMES; k++) {
-                    const i = start + (idx - start + k) % count;
+                    const i = start + (((idx - start) + k) % count);
                     const key = `${wId}@${i}`;
                     if (ildaLiveRef.current.has(key) || ildaRequestedRef.current.get(key) === i) continue;
                     if (ildaRequestedRef.current.size > 4096) ildaRequestedRef.current.clear();
@@ -627,7 +659,7 @@ export function useTimelinePlayback() {
     }, [ildaParserWorker]);
 
     // --- Cue frame builder --------------------------------------------------
-    const buildCueFrame = useCallback((cue, t, genOverrides = null) => {
+        const buildCueFrame = useCallback((cue, t, genOverrides = null) => {
         if (cue.type === 'ILDA') {
             const wId = cue.workerId;
             if (!wId) return null;
@@ -637,15 +669,15 @@ export function useTimelinePlayback() {
             const rel = t - cue.startTime;
             let idx = Math.floor(rel / Math.max(1e-4, interval));
             if (cue.isLooping) {
-                idx = start + (((idx - start) % count) + count) % count;
+                idx = start + (((idx % count) + count) % count);
             } else {
-                idx = Math.max(start, Math.min(idx, end - 1));
+                idx = Math.max(start, Math.min(start + idx, end - 1));
             }
             const liveKey = `${wId}@${idx}`;
             const live = ildaLiveRef.current.get(liveKey);
             // The worker's get-frame response wraps points in a metadata object
             // { points: Float32Array, isTypedArray, segments }. Unwrap so we hand
-            // the compile/send path a canonical 8-float-per-point Float32Array —
+            // the compile/send path a canonical 8-float-per-point Float32Array -
             // shipping the wrapper down the DAC send path made Showbridge's
             // buildFrameChunks compute totalPoints = wrapper.length = undefined,
             // yielding NaN buffer sizes and a main-process RangeError crash.
@@ -737,9 +769,20 @@ export function useTimelinePlayback() {
         // per-channel effect stack and applied through the main app's engine.
         const legacyLanes = chLanes.filter((l) => !(l && (l.effectId || (l.genId && l.genParamId))));
         if (legacyLanes.length > 0) frame = applyLanesToPoints(frame, legacyLanes, t);
+        // Params driven by active automation curves must not be overwritten by
+        // a clip's legacy static colour override (which carries hue/sat/brightness
+        // derived from a hex colour).
+        const curveDrivenParams = new Set();
+        for (const lane of chLanes) {
+            const clip = automationClipAt(lane, t);
+            if (clip && clip.effectId === 'color' && clip.paramId && !clip.muted) {
+                curveDrivenParams.add(clip.paramId);
+            }
+        }
         const effects = applyCueEffectOverrides(
             buildChannelEffects(chLanes, t, ch.id),
             pick?.effectOverrides,
+            curveDrivenParams,
         );
         if (effects.length > 0) {
             const res = applyEffects({ points: frame, isTypedArray: true }, effects, {

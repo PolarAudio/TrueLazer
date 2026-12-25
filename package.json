@@ -1,17 +1,22 @@
 {
   "name": "TrueLazer",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "development build",
   "main": "main.js",
   "scripts": {
     "start-renderer": "vite",
     "start": "concurrently --kill-others \"npm run start-renderer\" \"cross-env NODE_ENV=development electron .\"",
-    "build-native": "node-gyp rebuild --directory native",
-    "patches": "patch-package",
+    "build-native": "node -e \"const {execSync}=require('child_process'); if(process.platform!=='win32'){console.log('Skipping Windows-only NDI native build on',process.platform); process.exit(0);} execSync('node-gyp rebuild --directory native',{stdio:'inherit'});\"",
+    "patches": "node scripts/apply-abletonlink-patch.cjs && patch-package",
     "postinstall": "npm run patches && npm run build-native",
     "build": "vite build && electron-builder --publish never",
     "smoke": "electron main/smoke-electron.cjs",
-    "test": "vitest run"
+    "test": "vitest run",
+    "build:win": "vite build && electron-builder --win --publish never",
+    "build:mac": "vite build && electron-builder --mac --publish never",
+    "build:linux": "vite build && electron-builder --linux --publish never",
+    "build:all": "vite build && electron-builder -mwl --publish never",
+    "build-native:win": "node-gyp rebuild --directory native"
   },
   "overrides": {
     "better-sqlite3": "13.0.3"
@@ -20,7 +25,7 @@
     "appId": "com.truelazer.app",
     "productName": "TrueLazer",
     "copyright": "Copyright © 2026 ${author}",
-    "artifactName": "${productName}-Setup-${version}.${ext}",
+    "artifactName": "${productName}-${version}-${os}-${arch}.${ext}",
     "publish": {
       "provider": "github",
       "owner": "PolarAudio",
@@ -37,27 +42,9 @@
       "src/favicon.ico",
       "src/**/*",
       "dist/**/*",
-      "native/build/Release/ndi_wrapper.node",
-      "native/build/Release/Processing.NDI.Lib.x64.dll",
-      "!node_modules/better-sqlite3/prebuilds/darwin-*",
-      "!node_modules/better-sqlite3/prebuilds/linux-*",
-      "!node_modules/better-sqlite3/prebuilds/linuxmusl-*",
-      "!node_modules/better-sqlite3/prebuilds/win32-arm64.node",
-      "!node_modules/better-sqlite3/build/**",
-      "!node_modules/better-sqlite3/deps/**",
-      "!node_modules/better-sqlite3/src/**",
       "!node_modules/better-sqlite3-multiple-ciphers/**",
-      "!node_modules/jazz-midi/bin/10_16/**",
-      "!node_modules/jazz-midi/bin/11_15/**",
-      "!node_modules/jazz-midi/bin/linux64",
-      "!node_modules/jazz-midi/bin/linuxa7",
-      "!node_modules/jazz-midi/bin/macos64",
-      "!node_modules/jazz-midi/bin/macosa64",
-      "!node_modules/jazz-midi/bin/win32",
-      "!node_modules/@serialport/bindings-cpp/prebuilds/android-*",
-      "!node_modules/@serialport/bindings-cpp/prebuilds/darwin-*",
-      "!node_modules/@serialport/bindings-cpp/prebuilds/linux-*",
-      "!node_modules/@serialport/bindings-cpp/prebuilds/win32-ia32"
+      "!src/trueLazer - Copy.ico",
+      "!src/trueLazer_UI.png"
     ],
     "extraFiles": [
       {
@@ -80,19 +67,64 @@
     ],
     "asarUnpack": [
       "**/*.node",
-      "**/*.dll"
+      "**/*.dll",
+      "**/*.dylib",
+      "**/*.so"
     ],
     "win": {
       "icon": "src/favicon.ico",
       "target": [
-        "nsis"
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
       ]
     },
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
-      "license": "LICENSE"
-    }
+      "license": "LICENSE",
+      "artifactName": "${productName}-Setup-${version}.${ext}"
+    },
+    "mac": {
+      "icon": "src/trueLazer.png",
+      "category": "public.app-category.graphics-design",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ],
+      "identity": null,
+      "hardenedRuntime": false
+    },
+    "linux": {
+      "icon": "src/trueLazer.png",
+      "category": "Graphics",
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "maintainer": "PT. Temple Tunes Entertainment <support@truelazer.app>",
+      "synopsis": "Laser show control software"
+    },
+    "afterPack": "scripts/afterPack.cjs"
   },
   "keywords": [],
   "author": "PT. Temple Tunes Entertainment, CTO Kevin Bahr (MAXQON)",
@@ -132,5 +164,6 @@
     "react-dom": "^19.3.0",
     "stagelinq": "3.5.5",
     "webmidi": "^3.3.1"
-  }
+  },
+  "homepage": "https://github.com/PolarAudio/TrueLazer"
 }

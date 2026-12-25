@@ -1,7 +1,7 @@
 import React, { useRef, useState, useEffect } from 'react';
 import { resolveParam } from '../utils/effects';
 
-const RangeSlider = ({ min, max, step, value, rangeValue, onChange, onRangeChange, showRange = false, disabled = false, animSettings, progressRef, workerId, clipDuration, bpm, getFftLevels }) => {
+const RangeSlider = ({ min, max, step, value, rangeValue, onChange, onRangeChange, showRange = false, disabled = false, animSettings, progressRef, workerId, clipDuration, bpm, getFftLevels, onContextMenu }) => {
     const trackRef = useRef(null);
     const valueHandleRef = useRef(null);
     const valueFillRef = useRef(null);

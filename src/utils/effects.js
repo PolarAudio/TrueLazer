@@ -1,5 +1,7 @@
 import { effectDefinitions } from './effectDefinitions';
 import { reduceFramePoints } from './pointReducer';
+import { evaluateEnvelope, isEnvelopeEnabled, mapEnvelopeToRange, shouldUseQuantize } from './envelopeCurve';
+import { matrixChannelSteps, matrixStepForm } from './matrixEffects';
 
 // Hard safety cap for the per-frame effect pipeline. Effects that multiply
 // points (mirror additive, delay/chase in frame mode) compound multiplicatively,
@@ -19,6 +21,12 @@ export const MAX_EFFECT_POINTS = 16000;
 // number of echoes and only trims per-echo fidelity when the concatenation
 // would exceed this budget. Overridable per-call via context.framePointBudget.
 export const DEFAULT_FRAME_POINT_BUDGET = 1000;
+
+// Animated effects that can consume a MAtrix phase offset per DAC slice
+// (Phase 2). When matrixMode is on, the frame is spread to one slice per
+// assigned DAC and each slice's animation phase is shifted by its matrix
+// step fraction, so paired wings (e.g. ch1+ch16) share phase.
+const MATRIX_PHASE_EFFECTS = new Set(['rotate', 'wave', 'noise', 'color', 'move', 'strobe']);
 
 // X/Y axis pairs that stay in lockstep when the effect's `linkXY` flag is on:
 // animating one axis also mirrors its resolved value onto the partner (unless
@@ -70,6 +78,22 @@ export function calculateAnimPhase(rawProgress, settings, baseValue, range) {
     } else {
         animPhase = progress % 1.0;
         if (direction === 'backward') animPhase = 1.0 - animPhase;
+    }
+
+    // Envelope Curve: applied after selected sync + speed + playstyle, before range mapping.
+    // No overshoot; normalized curve output is clamped 0..1; output is clamped to range.
+    if (isEnvelopeEnabled(settings)) {
+        let envPhase = animPhase;
+        if (style !== 'once' && style !== 'bounce') {
+            envPhase = ((envPhase % 1.0) + 1.0) % 1.0;
+        } else {
+            envPhase = Math.max(0, Math.min(1, envPhase));
+        }
+        const envValue = evaluateEnvelope(settings.envelope, envPhase);
+        if (range && Array.isArray(range) && range.length === 2) {
+            return mapEnvelopeToRange(envValue, range, baseValue);
+        }
+        return baseValue;
     }
 
     if (range && Array.isArray(range) && range.length === 2) {
@@ -146,12 +170,18 @@ export function resolveParam(key, baseValue, animSettings, context, minVal, maxV
         }
     } else if (settings.syncMode === 'fft') {
         const level = fftLevels[settings.fftRange || 'low'] || 0;
-        if (range) return range[0] + (range[1] - range[0]) * level;
-        return baseValue;
+        if (isEnvelopeEnabled(settings)) {
+            // Envelope applies after FFT speed source instead of returning early.
+            rawProgress = level;
+        } else {
+            if (range) return range[0] + (range[1] - range[0]) * level;
+            return baseValue;
+        }
     }
 
     // Quantize param transport position (BPM-synced): snap progress to beat/bar grid.
-    if (settings.syncMode === 'bpm' && settings.quantize && settings.quantize !== 'off') {
+    // Envelope Curve is OR Quantize, not both: envelope snapping overrides quantize.
+    if (shouldUseQuantize(settings) && settings.syncMode === 'bpm' && settings.quantize && settings.quantize !== 'off') {
         const qBeats = ({ '1/4': 0.25, '1/2': 0.5, '1': 1, 'bar': 4, '2bar': 8, '4bar': 16 })[settings.quantize];
         const paramBeats = Math.max(0.1, settings.beats || 4);
         if (qBeats && Number.isFinite(qBeats)) {
@@ -202,6 +232,22 @@ function reduceChannelDistributedPoints(points, maxPointsPerSlice) {
     return result;
 }
 
+// Spread a single logical frame into one identical slice per DAC, keyed by
+// physical DAC index — the same layout channel Delay/Chase emit, so the DAC
+// send path and downstream slice-aware effects treat it uniformly.
+function distributePointsPerDac(points, numPoints, dacCount) {
+    const sliceLen = numPoints * 8;
+    const buffer = new Float32Array(sliceLen * dacCount);
+    const distributions = new Map();
+    for (let i = 0; i < dacCount; i++) {
+        const start = i * sliceLen;
+        buffer.set(points.subarray(0, sliceLen), start);
+        distributions.set(i, { start, length: sliceLen });
+    }
+    buffer._channelDistributions = distributions;
+    return buffer;
+}
+
 // Global processing buffer and utilities for performance
 let globalProcessingBuffer = new Float32Array(1024 * 8);
 let globalBufferResizeCount = 0;
@@ -234,7 +280,21 @@ export function applyEffects(frame, effects, context = {}) {
     let activePoints = globalProcessingBuffer;
     if (isSourceTyped) {
         activePoints.set(sourcePoints);
+        // Float32Array.set() copies elements only — the per-channel
+        // distribution map (an expando on the source buffer) would be lost
+        // when a channel-mode frame crosses from one applyEffects pass to
+        // the next (clip -> layer -> master in App.jsx). The next channel
+        // effect would then treat the concatenated slices as a single
+        // frame and replicate the whole buffer per DAC (N^2 point blowup).
+        // Carry the map over explicitly, and clear any stale map left on
+        // the shared processing buffer by an earlier call.
+        if (sourcePoints._channelDistributions) {
+            activePoints._channelDistributions = sourcePoints._channelDistributions;
+        } else {
+            delete activePoints._channelDistributions;
+        }
     } else {
+        delete activePoints._channelDistributions;
         // Fallback copy for non-typed arrays (objects)
         for (let i = 0; i < currentNumPoints; i++) {
             const p = sourcePoints[i];
@@ -281,22 +341,96 @@ export function applyEffects(frame, effects, context = {}) {
             }
         }
 
+        // MAtrix phase distribution (Phase 2): animated effects with
+        // matrixMode on spread the frame to one slice per assigned DAC
+        // (once — later effects reuse the distribution) and shift each
+        // slice's animation phase by its matrix step fraction
+        // (step / group cycle length). The base progression still follows
+        // the clip/effect clock carried in context (fps/bpm/clipDuration
+        // and each effect's own time base); the matrix offset is a
+        // fraction of the effect's own cycle, so wings pairing in the
+        // step map means paired outputs share phase at every instant.
+        // Previews keep the single-frame shape (phase 0), like channel
+        // Delay previews show the undistributed source.
+        let matrixPhaseFor = null;
+        if (MATRIX_PHASE_EFFECTS.has(effect.id) && (resolvedParams.matrixMode || resolvedParams.useMatrix) && !context.forPreview) {
+            const assigned = context.assignedDacs;
+            if (Array.isArray(assigned) && assigned.length > 0) {
+                if (!(activePoints._channelDistributions && activePoints._channelDistributions.size > 0)) {
+                    activePoints = distributePointsPerDac(activePoints, currentNumPoints, assigned.length);
+                    currentNumPoints = activePoints.length / 8;
+                }
+                const selection = resolveMatrixGroupSelection(assigned, resolvedParams);
+                const info = matrixChannelSteps(assigned.length, {
+                    groupCount: resolvedParams.matrixGroupCount ?? 1,
+                    blockSize: resolvedParams.matrixBlockSize ?? 1,
+                    wingCount: resolvedParams.matrixWingCount ?? 1,
+                    direction: resolvedParams.matrixDirection ?? 'left_to_right',
+                });
+                // Spread shaping: offset = Phase + Low + (High-Low) * Form(stepFraction)
+                // * PhaseSize (all cycle fractions, defaults 0/0/1/1 + Linear = full
+                // spread). Phase Size scales how much of the cycle the group
+                // progression covers; Low/High limit the phase range it maps
+                // into — e.g. High=0.25 keeps a rainbow spread across channels
+                // inside one quarter of the spectrum instead of the full cycle.
+                const clamp01 = (v, fallback) => {
+                    const n = Number(v);
+                    return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : fallback;
+                };
+                const mPhase = clamp01(resolvedParams.matrixPhase, 0);
+                const mSize = clamp01(resolvedParams.matrixPhaseSize, 1);
+                const mLow = clamp01(resolvedParams.matrixLow, 0);
+                const mHigh = Math.max(mLow, clamp01(resolvedParams.matrixHigh, 1));
+                matrixPhaseFor = (physicalIndex) => {
+                    const mapped = selection.matrixIndexByPhysical[physicalIndex];
+                    const pos = Number.isFinite(mapped) ? mapped : physicalIndex;
+                    const cycle = Math.max(1, info.groupCounts[info.groupIds[pos] || 0] || 1);
+                    const stepFraction = ((info.steps[pos] || 0) % cycle) / cycle;
+                    const shaped = matrixStepForm(resolvedParams.matrixForm, stepFraction);
+                    return mPhase + mLow + (mHigh - mLow) * shaped * mSize;
+                };
+            }
+        }
+        const phaseArg = (dacIndex) => (matrixPhaseFor ? matrixPhaseFor(dacIndex) : 0);
+
+        // Slice-local dispatch for in-place effects: when the buffer is
+        // per-channel distributed, each slice is a logical frame again.
+        // Subarray views share memory with the parent buffer, so handlers
+        // mutate their slice in place with zero copies, and index-based
+        // effects (rainbow/palette gradients, blanking segments) rebase
+        // per slice instead of spanning the concatenation. Continuous-phase
+        // handlers (rotate/wave/noise) are safe to call once per slice at
+        // the same timestamp: only the first call integrates dt.
+        const runInPlace = (fn) => {
+            const dists = activePoints._channelDistributions;
+            if (dists && dists.size > 0) {
+                for (const [dacIndex, dist] of dists.entries()) {
+                    const start = Math.max(0, dist.start);
+                    const end = Math.min(dist.start + dist.length, activePoints.length);
+                    if (end <= start) continue;
+                    fn(activePoints.subarray(start, end), (end - start) / 8, dacIndex);
+                }
+            } else {
+                fn(activePoints, currentNumPoints, 0);
+            }
+        };
+
         // Dispatch to appropriate handler
         switch (effect.id) {
             // --- Existing effects ---
-            case 'rotate': applyRotate(activePoints, currentNumPoints, resolvedParams, effectiveProgress, time, effectStates, effect.instanceId); break;
-            case 'scale': applyScale(activePoints, currentNumPoints, resolvedParams); break;
-            case 'translate': applyTranslate(activePoints, currentNumPoints, resolvedParams); break;
-            case 'color': applyColor(activePoints, currentNumPoints, resolvedParams, time); break;
-            case 'wave': applyWave(activePoints, currentNumPoints, resolvedParams, time, effectStates, effect.instanceId); break;
-            case 'blanking': applyBlanking(activePoints, currentNumPoints, resolvedParams); break;
-            case 'strobe': applyStrobe(activePoints, currentNumPoints, resolvedParams, time); break;
-            case 'mirror': 
-                activePoints = applyMirror(activePoints, currentNumPoints, resolvedParams); 
+            case 'rotate': runInPlace((pts, n, dacIndex) => applyRotate(pts, n, resolvedParams, effectiveProgress, time, effectStates, effect.instanceId, phaseArg(dacIndex))); break;
+            case 'scale': runInPlace((pts, n) => applyScale(pts, n, resolvedParams)); break;
+            case 'translate': runInPlace((pts, n) => applyTranslate(pts, n, resolvedParams)); break;
+            case 'color': runInPlace((pts, n, dacIndex) => applyColor(pts, n, resolvedParams, time, phaseArg(dacIndex))); break;
+            case 'wave': runInPlace((pts, n, dacIndex) => applyWave(pts, n, resolvedParams, time, effectStates, effect.instanceId, phaseArg(dacIndex))); break;
+            case 'blanking': runInPlace((pts, n) => applyBlanking(pts, n, resolvedParams)); break;
+            case 'strobe': runInPlace((pts, n, dacIndex) => applyStrobe(pts, n, resolvedParams, time, phaseArg(dacIndex))); break;
+            case 'mirror':
+                activePoints = applyMirror(activePoints, currentNumPoints, resolvedParams);
                 currentNumPoints = activePoints.length / 8;
                 break;
-            case 'warp': applyWarp(activePoints, currentNumPoints, resolvedParams); break;
-            case 'move': applyMove(activePoints, currentNumPoints, resolvedParams, time); break;
+            case 'warp': runInPlace((pts, n) => applyWarp(pts, n, resolvedParams)); break;
+            case 'move': runInPlace((pts, n, dacIndex) => applyMove(pts, n, resolvedParams, time, phaseArg(dacIndex))); break;
             case 'delay': 
                 if (effectStates && effect.instanceId) { 
                     activePoints = applyDelay(activePoints, currentNumPoints, resolvedParams, effectStates, effect.instanceId, context); 
@@ -309,10 +443,10 @@ export function applyEffects(frame, effects, context = {}) {
                 break;
 
             // --- New point‑based effects ---
-            case 'invert': applyInvert(activePoints, currentNumPoints, resolvedParams); break;
-            case 'noise': applyNoise(activePoints, currentNumPoints, resolvedParams, time); break;
-            case 'threshold': applyThreshold(activePoints, currentNumPoints, resolvedParams); break;
-            case 'grow': applyGrow(activePoints, currentNumPoints, resolvedParams); break;
+            case 'invert': runInPlace((pts, n) => applyInvert(pts, n, resolvedParams)); break;
+            case 'noise': runInPlace((pts, n, dacIndex) => applyNoise(pts, n, resolvedParams, time, phaseArg(dacIndex))); break;
+            case 'threshold': runInPlace((pts, n) => applyThreshold(pts, n, resolvedParams)); break;
+            case 'grow': runInPlace((pts, n) => applyGrow(pts, n, resolvedParams)); break;
 
             // ... other existing effects continued ...
             default: /* no-op */ break;
@@ -374,11 +508,11 @@ function getContinuousPhase(effectStates, key, time, speed, dirMult = 1) {
     return state.phase;
 }
 
-function applyRotate(points, numPoints, params, progress, time, effectStates, instanceId) {
+function applyRotate(points, numPoints, params, progress, time, effectStates, instanceId, matrixPhase = 0) {
     const { angle, speed, direction } = params;
     const dirMult = direction === 'CCW' ? -1 : 1;
     const phaseOffset = getContinuousPhase(effectStates, instanceId ? `rotate:${instanceId}` : null, time, speed, dirMult);
-    const currentAngle = (angle * Math.PI / 180) + phaseOffset;
+    const currentAngle = (angle * Math.PI / 180) + phaseOffset + matrixPhase * Math.PI * 2;
     const sin = Math.sin(currentAngle);
     const cos = Math.cos(currentAngle);
     for (let i = 0; i < numPoints; i++) {
@@ -498,7 +632,7 @@ const PRESET_PALETTES = {
     ]
 };
 
-export function applyColor(points, numPoints, params, time = 0) {
+export function applyColor(points, numPoints, params, time = 0, matrixPhase = 0) {
     if (!points || numPoints <= 0) return;
     const {
         mode = 'solid', r = 255, g = 255, b = 255, color,
@@ -508,6 +642,7 @@ export function applyColor(points, numPoints, params, time = 0) {
     } = params;
 
     const cycleTime = time * 0.001 * cycleSpeed;
+    const bri = (typeof brightness === 'number' && isFinite(brightness)) ? Math.max(0, Math.min(1, brightness)) : 1;
     const isTyped = points instanceof Float32Array || (typeof points.length === 'number' && typeof points[0] === 'number');
 
     if (mode === 'palette') {
@@ -518,7 +653,7 @@ export function applyColor(points, numPoints, params, time = 0) {
 
         const colorCount = colors.length;
         const invNumPoints = paletteSpread / numPoints;
-        const baseOffset = (cycleTime * 0.5) + (rainbowOffset / 360);
+        const baseOffset = (cycleTime * 0.5) + (rainbowOffset / 360) + matrixPhase;
 
         for (let i = 0; i < numPoints; i++) {
             let normalizedPos = (i * invNumPoints + baseOffset) % 1.0;
@@ -530,9 +665,9 @@ export function applyColor(points, numPoints, params, time = 0) {
             const c1 = colors[index % colorCount];
             const c2 = colors[(index + 1) % colorCount];
 
-            const cr = Math.round(c1.r + (c2.r - c1.r) * factor);
-            const cg = Math.round(c1.g + (c2.g - c1.g) * factor);
-            const cb = Math.round(c1.b + (c2.b - c1.b) * factor);
+            const cr = Math.round((c1.r + (c2.r - c1.r) * factor) * bri);
+            const cg = Math.round((c1.g + (c2.g - c1.g) * factor) * bri);
+            const cb = Math.round((c1.b + (c2.b - c1.b) * factor) * bri);
 
             if (isTyped) {
                 const offset = i * 8;
@@ -548,7 +683,7 @@ export function applyColor(points, numPoints, params, time = 0) {
     } else if (mode === 'rainbow') {
         const palette = rainbowPalette || 'rainbow';
         const invNumPoints = rainbowSpread / numPoints;
-        const baseOffset = (cycleTime * 0.5) + (rainbowOffset / 360);
+        const baseOffset = (cycleTime * 0.5) + (rainbowOffset / 360) + matrixPhase;
 
         if (palette === 'rainbow') {
             // Direct zero-allocation HSL rainbow (S=1, L=0.5)
@@ -571,6 +706,7 @@ export function applyColor(points, numPoints, params, time = 0) {
                     case 4: cr = up; cg = 0; cb = 255; break;
                     default: cr = 255; cg = 0; cb = down; break;
                 }
+                if (bri !== 1) { cr = Math.round(cr * bri); cg = Math.round(cg * bri); cb = Math.round(cb * bri); }
 
                 if (isTyped) {
                     const offset = i * 8;
@@ -615,18 +751,24 @@ export function applyColor(points, numPoints, params, time = 0) {
             }
         }
     } else {
-        let fr = r, fg = g, fb = b;
-
-        // HSV Parameters take priority for animation
+        // One canonical solid-colour path: HSV sliders/curves win when present;
+        // hex `color` and legacy r/g/b are converted into the same HSV space so
+        // matrixPhase, brightness and hue automation behave identically across
+        // every representation and every UI (Show Control, Timeline, presets).
+        let solidHsv = null;
         if (hue !== undefined && saturation !== undefined && brightness !== undefined) {
-            [fr, fg, fb] = hsvToRgb(hue, saturation, brightness);
+            solidHsv = { h: hue, s: saturation, v: brightness };
         } else if (color) {
             const c = hexToRgb(color);
-            fr = c.r; fg = c.g; fb = c.b;
+            solidHsv = rgbToHsv(c.r, c.g, c.b);
+        } else {
+            solidHsv = rgbToHsv(r, g, b);
         }
+        const offsetHue = (((solidHsv.h + matrixPhase) % 1) + 1) % 1;
+        const [fr, fg, fb] = hsvToRgb(offsetHue, solidHsv.s, solidHsv.v);
 
         if (cycleSpeed !== 0) {
-            let hueNorm = (cycleTime * (50 / 360)) % 1.0;
+            let hueNorm = ((cycleTime * (50 / 360)) + matrixPhase) % 1.0;
             if (hueNorm < 0) hueNorm += 1.0;
             const [cr, cg, cb] = hslToRgb(hueNorm, 1, 0.5);
             for (let i = 0; i < numPoints; i++) {
@@ -694,9 +836,9 @@ function hslToRgb(h, s, l) {
     ];
 }
 
-function applyWave(points, numPoints, params, time, effectStates, instanceId) {
+function applyWave(points, numPoints, params, time, effectStates, instanceId, matrixPhase = 0) {
     const { amplitude, frequency, speed, direction } = params;
-    const timeShift = getContinuousPhase(effectStates, instanceId ? `wave:${instanceId}` : null, time, speed);
+    const timeShift = getContinuousPhase(effectStates, instanceId ? `wave:${instanceId}` : null, time, speed) + matrixPhase * Math.PI * 2;
     for (let i = 0; i < numPoints; i++) {
         const offset = i * 8;
         if (direction === 'x') {
@@ -747,9 +889,11 @@ export function applyBlanking(points, numPoints, params) {
     }
 }
 
-function applyStrobe(points, numPoints, params, time) {
+function applyStrobe(points, numPoints, params, time, matrixPhase = 0) {
     const { strobeSpeed, strobeAmount } = params;
-    const cyclePosition = (time % strobeSpeed) / strobeSpeed;
+    const cyclePosition = strobeSpeed > 0
+        ? (((time % strobeSpeed) / strobeSpeed) + matrixPhase) % 1
+        : (time % strobeSpeed) / strobeSpeed;
     if (cyclePosition < strobeAmount) {
         for (let i = 0; i < numPoints; i++) {
             points[i * 8 + 6] = 1;
@@ -1033,11 +1177,13 @@ function applyWarp(points, numPoints, params) {
     return points;
 }
 
-function applyMove(points, numPoints, params, time) {
+function applyMove(points, numPoints, params, time, matrixPhase = 0) {
     const { speedX, speedY, sizeX = 1.0, sizeY = 1.0 } = params;
     const t = time * 0.001;
-    const offsetX = t * speedX;
-    const offsetY = t * speedY;
+    // One full bounce cycle spans 4*size of travel, so a matrix phase
+    // fraction shifts the bounce by that fraction of its cycle per axis.
+    const offsetX = t * speedX + matrixPhase * 4 * sizeX;
+    const offsetY = t * speedY + matrixPhase * 4 * sizeY;
     // Bounce the shape within [-sizeX, sizeX] x [-sizeY, sizeY] using a reflex
     // triangle wave (cycle period 4*size, wrapping at twice the size).
     const fold = (v, size) => {
@@ -1087,9 +1233,9 @@ function applyInvert(points, numPoints, params) {
     return points;
 }
 
-function applyNoise(points, numPoints, params, time) {
+function applyNoise(points, numPoints, params, time, matrixPhase = 0) {
     const { amplitude = 0.05, scale = 5, speed = 1, seed = 0 } = params;
-    const t = time * 0.001 * speed;
+    const t = time * 0.001 * speed + matrixPhase * Math.PI * 2;
     
     // Simple but stable pseudo-noise based on coordinates
     const getNoise = (nx, ny, nt) => {
@@ -1242,80 +1388,100 @@ function applyDelay(points, numPoints, params, effectStates, instanceId, context
     history.unshift(new Float32Array(points.subarray(0, currentFrameLen)));
 
     if (mode === 'segment') {
-        // SEGMENT MODE THRESHOLD: Minimum 5 points required
-        if (numPoints < 5) {
+        const sourceDists = points._channelDistributions;
+        const hasDists = !!(sourceDists && sourceDists.size > 0);
+        // SEGMENT MODE THRESHOLD: Minimum 5 points required (per slice when distributed)
+        if (numPoints < 5 && !hasDists) {
             return points;
         }
 
         const maxHistory = delayFrames * steps + 1;
         safeTrimHistory(history, maxHistory);
         const newPoints = new Float32Array(currentFrameLen);
-        for (let i = 0; i < numPoints; i++) {
+        // Slice-local when distributed: normalized position and bridges
+        // restart per DAC slice instead of spanning the concatenation.
+        const segments = hasDists
+            ? Array.from(sourceDists.values()).map((d) => ({ start: d.start, length: d.length, numPoints: Math.floor(d.length / 8) }))
+            : [{ start: 0, length: currentFrameLen, numPoints }];
+        const stepForNorm = (norm) => {
             let step = 0;
-            const norm = i / numPoints;
             if (delayDirection === 'left_to_right') step = Math.floor(norm * steps);
             else if (delayDirection === 'right_to_left') step = Math.floor((1 - norm) * steps);
             else if (delayDirection === 'center_to_out') step = Math.floor(Math.abs(norm - 0.5) * 2 * steps);
             else if (delayDirection === 'out_to_center') step = Math.floor((1 - Math.abs(norm - 0.5) * 2) * steps);
-            step = Math.min(steps - 1, Math.max(0, step));
+            return Math.min(steps - 1, Math.max(0, step));
+        };
 
-            const idx = step * delayFrames;
-            const echo = (idx < history.length) ? history[idx] : null;
-            const factor = Math.pow(decay, step);
-            const off = i * 8;
+        for (const segment of segments) {
+            if (segment.numPoints < 5) {
+                newPoints.set(points.subarray(segment.start, segment.start + segment.length), segment.start);
+                continue;
+            }
+            for (let i = 0; i < segment.numPoints; i++) {
+                const norm = i / segment.numPoints;
+                const step = stepForNorm(norm);
 
-            if (echo && echo.length > 0) {
-                let echoOff;
-                if (echo.length === currentFrameLen) {
-                    echoOff = off;
-                } else {
-                    const echoNumPoints = echo.length / 8;
-                    let echoIdx = Math.floor(norm * echoNumPoints);
-                    if (echoIdx >= echoNumPoints) echoIdx = echoNumPoints - 1;
-                    echoOff = echoIdx * 8;
+                const idx = step * delayFrames;
+                const echo = (idx < history.length) ? history[idx] : null;
+                const factor = Math.pow(decay, step);
+                const off = segment.start + i * 8;
+
+                // Where this slice lives inside the echo buffer: same layout
+                // when history was recorded distributed, local otherwise.
+                let echoBase = null;
+                if (echo && echo.length > 0) {
+                    if (hasDists && echo.length >= segment.start + segment.length) echoBase = segment.start;
+                    else echoBase = 0;
                 }
 
-                newPoints[off] = echo[echoOff];
-                newPoints[off + 1] = echo[echoOff + 1];
-                newPoints[off + 2] = echo[echoOff + 2];
-                newPoints[off + 3] = echo[echoOff + 3] * factor;
-                newPoints[off + 4] = echo[echoOff + 4] * factor;
-                newPoints[off + 5] = echo[echoOff + 5] * factor;
-
-                // CRITICAL: Preserve blanking from current frame (e.g. Mirror bridges) 
-                // OR use the blanking from the echo frame.
-                const inputBlanked = points[off + 6] > 0.5;
-                newPoints[off + 6] = inputBlanked ? 1 : echo[echoOff + 6];
-                if (newPoints[off + 6] > 0.5) {
-                    newPoints[off + 3] = 0; newPoints[off + 4] = 0; newPoints[off + 5] = 0;
-                }
-
-                newPoints[off + 7] = echo[echoOff + 7];
-
-                // 2-POINT BLANKING BRIDGE for step transitions
-                if (i > 0) {
-                    const prevNorm = (i - 1) / numPoints;
-                    let prevStep = 0;
-                    if (delayDirection === 'left_to_right') prevStep = Math.floor(prevNorm * steps);
-                    else if (delayDirection === 'right_to_left') prevStep = Math.floor((1 - prevNorm) * steps);
-                    else if (delayDirection === 'center_to_out') prevStep = Math.floor(Math.abs(prevNorm - 0.5) * 2 * steps);
-                    else if (delayDirection === 'out_to_center') prevStep = Math.floor((1 - Math.abs(prevNorm - 0.5) * 2) * steps);
-                    prevStep = Math.min(steps - 1, Math.max(0, prevStep));
-
-                    if (prevStep !== step) {
-                        // 1. Blank the destination point
-                        newPoints[off + 6] = 1;
-                        newPoints[off + 3] = 0; newPoints[off + 4] = 0; newPoints[off + 5] = 0;
-
-                        // 2. Blank the source point (previous point)
-                        const prevOff = (i - 1) * 8;
-                        newPoints[prevOff + 6] = 1;
-                        newPoints[prevOff + 3] = 0; newPoints[prevOff + 4] = 0; newPoints[prevOff + 5] = 0;
+                if (echoBase !== null) {
+                    const echoSliceLen = echoBase === segment.start && hasDists ? segment.length : echo.length;
+                    let echoOff;
+                    if (echoSliceLen === segment.length) {
+                        echoOff = echoBase + i * 8;
+                    } else {
+                        const echoNumPoints = echoSliceLen / 8;
+                        let echoIdx = Math.floor(norm * echoNumPoints);
+                        if (echoIdx >= echoNumPoints) echoIdx = echoNumPoints - 1;
+                        echoOff = echoBase + echoIdx * 8;
                     }
+
+                    newPoints[off] = echo[echoOff];
+                    newPoints[off + 1] = echo[echoOff + 1];
+                    newPoints[off + 2] = echo[echoOff + 2];
+                    newPoints[off + 3] = echo[echoOff + 3] * factor;
+                    newPoints[off + 4] = echo[echoOff + 4] * factor;
+                    newPoints[off + 5] = echo[echoOff + 5] * factor;
+
+                    // CRITICAL: Preserve blanking from current frame (e.g. Mirror bridges)
+                    // OR use the blanking from the echo frame.
+                    const inputBlanked = points[off + 6] > 0.5;
+                    newPoints[off + 6] = inputBlanked ? 1 : echo[echoOff + 6];
+                    if (newPoints[off + 6] > 0.5) {
+                        newPoints[off + 3] = 0; newPoints[off + 4] = 0; newPoints[off + 5] = 0;
+                    }
+
+                    newPoints[off + 7] = echo[echoOff + 7];
+
+                    // 2-POINT BLANKING BRIDGE for step transitions
+                    if (i > 0) {
+                        const prevStep = stepForNorm((i - 1) / segment.numPoints);
+
+                        if (prevStep !== step) {
+                            // 1. Blank the destination point
+                            newPoints[off + 6] = 1;
+                            newPoints[off + 3] = 0; newPoints[off + 4] = 0; newPoints[off + 5] = 0;
+
+                            // 2. Blank the source point (previous point)
+                            const prevOff = segment.start + (i - 1) * 8;
+                            newPoints[prevOff + 6] = 1;
+                            newPoints[prevOff + 3] = 0; newPoints[prevOff + 4] = 0; newPoints[prevOff + 5] = 0;
+                        }
+                    }
+                } else {
+                    newPoints.set(points.subarray(off, off + 8), off);
+                    newPoints[off + 3] = 0; newPoints[off + 4] = 0; newPoints[off + 5] = 0; newPoints[off + 6] = 1;
                 }
-            } else {
-                newPoints.set(points.subarray(off, off + 8), off);
-                newPoints[off + 3] = 0; newPoints[off + 4] = 0; newPoints[off + 5] = 0; newPoints[off + 6] = 1;
             }
         }
         if (points._channelDistributions) newPoints._channelDistributions = points._channelDistributions;
@@ -1333,6 +1499,78 @@ function applyDelay(points, numPoints, params, effectStates, instanceId, context
                 points: echoPoints,
                 factor: Math.pow(decay, k)
             });
+        }
+
+        // Distributed input: run frame delay per DAC slice and rebuild the
+        // distribution map (like Mirror), instead of concatenating echoes
+        // of the whole concatenated buffer and dropping per-channel routing.
+        const frameSourceDists = points._channelDistributions;
+        if (frameSourceDists && frameSourceDists.size > 0) {
+            const distFrameBudget = Math.max(1, Math.floor((context && context.framePointBudget) || DEFAULT_FRAME_POINT_BUDGET));
+            const extractSlice = (buf, dist) => {
+                if (!buf) return null;
+                if (buf.length >= dist.start + dist.length) return buf.subarray(dist.start, dist.start + dist.length);
+                if (buf.length >= dist.length) return buf.subarray(0, dist.length);
+                return null;
+            };
+            const outBuffers = [];
+            const newDists = new Map();
+            let totalOut = 0;
+            for (const [dacIndex, dist] of frameSourceDists.entries()) {
+                const currentSlice = points.subarray(dist.start, dist.start + dist.length);
+                let sliceEchoes = echoes.map((echo) => ({
+                    points: extractSlice(echo.points, dist) || currentSlice,
+                    factor: echo.factor,
+                }));
+                const countSlicePoints = (list) => list.reduce((sum, e, k) => sum + e.points.length / 8 + (k < list.length - 1 ? 1 : 0), 0);
+                if (countSlicePoints(sliceEchoes) > distFrameBudget && sliceEchoes.length > 1) {
+                    const perEchoBudget = Math.max(1, Math.floor((distFrameBudget - (sliceEchoes.length - 1)) / sliceEchoes.length));
+                    sliceEchoes = sliceEchoes.map((e) => ({
+                        factor: e.factor,
+                        points: e.points.length / 8 > perEchoBudget ? reduceFramePoints(e.points, e.points.length / 8, perEchoBudget) : e.points,
+                    }));
+                }
+                const sliceBuf = new Float32Array(countSlicePoints(sliceEchoes) * 8);
+                let sliceOff = 0;
+                sliceEchoes.forEach((echo, k) => {
+                    const src = echo.points;
+                    const srcNumPoints = src.length / 8;
+                    for (let i = 0; i < srcNumPoints; i++) {
+                        const srcOff = i * 8;
+                        const dstOff = sliceOff + i * 8;
+                        sliceBuf[dstOff] = src[srcOff];
+                        sliceBuf[dstOff + 1] = src[srcOff + 1];
+                        sliceBuf[dstOff + 2] = src[srcOff + 2];
+                        sliceBuf[dstOff + 3] = src[srcOff + 3] * echo.factor;
+                        sliceBuf[dstOff + 4] = src[srcOff + 4] * echo.factor;
+                        sliceBuf[dstOff + 5] = src[srcOff + 5] * echo.factor;
+                        if (k > 0 && i === 0) {
+                            sliceBuf[dstOff + 6] = 1;
+                            sliceBuf[dstOff + 3] = 0; sliceBuf[dstOff + 4] = 0; sliceBuf[dstOff + 5] = 0;
+                        } else {
+                            sliceBuf[dstOff + 6] = src[srcOff + 6];
+                        }
+                        sliceBuf[dstOff + 7] = src[srcOff + 7];
+                    }
+                    sliceOff += srcNumPoints * 8;
+                    if (k < sliceEchoes.length - 1 && srcNumPoints > 0) {
+                        const lastSrcOff = (srcNumPoints - 1) * 8;
+                        sliceBuf[sliceOff] = src[lastSrcOff];
+                        sliceBuf[sliceOff + 1] = src[lastSrcOff + 1];
+                        sliceBuf[sliceOff + 2] = src[lastSrcOff + 2];
+                        sliceBuf[sliceOff + 6] = 1;
+                        sliceOff += 8;
+                    }
+                });
+                outBuffers.push(sliceBuf);
+                newDists.set(dacIndex, { start: totalOut, length: sliceBuf.length });
+                totalOut += sliceBuf.length;
+            }
+            const distResult = new Float32Array(totalOut);
+            let outPos = 0;
+            for (const buf of outBuffers) { distResult.set(buf, outPos); outPos += buf.length; }
+            distResult._channelDistributions = newDists;
+            return distResult;
         }
 
         // Calculate precise total points needed by summing all echo sizes
@@ -1420,16 +1658,36 @@ function applyDelay(points, numPoints, params, effectStates, instanceId, context
             }
         }
 
-        // NOTE: frame-mode delay concatenates per-echo copies, so input channel
-        // distributions (if any) would describe echo 0 only — drop them instead of
-        // copying stale offsets. Use channel mode for per-channel output.
+        // NOTE: frame-mode delay concatenates per-echo copies. Distributed
+        // inputs are handled per slice above (with a rebuilt map); this
+        // plain path only runs when there is no distribution to preserve.
         return newPoints;
     } else {
         const { assignedDacs } = context || {};
         let channelDelayMap = new Map();
         let maxStep = 0;
         const isCustom = useCustomOrder || params.delayMode === 'channel';
-        if (isCustom) {
+        if ((params.matrixMode || params.useMatrix) && mode === 'channel') {
+            // MAtrix replaces the direction distribution: each DAC's delay
+            // step comes from its matrix position (saved-group order), so
+            // mirrored wings (e.g. ch1+ch16) share the same echo timing.
+            // Distribution keys remain physical DAC indices.
+            const selection = resolveMatrixGroupSelection(assignedDacs || [], params);
+            const N = (assignedDacs && assignedDacs.length ? assignedDacs.length : 1) || 1;
+            const info = matrixChannelSteps(N, {
+                groupCount: params.matrixGroupCount ?? params.groupCount ?? 1,
+                blockSize: params.matrixBlockSize ?? params.blockSize ?? 1,
+                wingCount: params.matrixWingCount ?? params.wingCount ?? 1,
+                direction: params.matrixDirection ?? delayDirection ?? 'left_to_right',
+            });
+            for (let physicalIndex = 0; physicalIndex < N; physicalIndex++) {
+                const matrixIndex = Number.isFinite(selection.matrixIndexByPhysical[physicalIndex])
+                    ? selection.matrixIndexByPhysical[physicalIndex] : physicalIndex;
+                const step = info.steps[matrixIndex] || 0;
+                channelDelayMap.set(physicalIndex, step);
+                maxStep = Math.max(maxStep, step);
+            }
+        } else if (isCustom) {
             const list = resolveChannelStepOrder(customOrder, assignedDacs);
             list.forEach((dacIdx, step) => { channelDelayMap.set(dacIdx, step); maxStep = Math.max(maxStep, step); });
         } else {
@@ -1450,6 +1708,46 @@ function applyDelay(points, numPoints, params, effectStates, instanceId, context
         for (let k = 0; k < numEchoes; k++) {
             const index = k * delayFrames;
             echoes.push({ points: (index < history.length) ? history[index] : null, factor: Math.pow(decay, k), index: k });
+        }
+        // If the input is already per-channel distributed (e.g. a channel-mode
+        // Chase ran earlier in the stack or in a previous pass), `numPoints`
+        // is the concatenated total, not one frame. Delay each DAC's OWN
+        // slice by that DAC's step and keep the buffer shape untouched —
+        // treating the concatenation as a single frame would emit one full
+        // concatenated copy per DAC (N^2 blowup) and every DAC would show
+        // every other channel's delayed content. History entries recorded
+        // above are whole distributed buffers, so echo slices are read back
+        // at the same offsets (bounds-guarded for layout changes).
+        const sourceDists = points._channelDistributions;
+        if (sourceDists && sourceDists.size > 0) {
+            const distributedBuffer = new Float32Array(points.subarray(0, numPoints * 8));
+            for (const [dacIndex, dist] of sourceDists.entries()) {
+                const step = channelDelayMap.get(dacIndex) ?? 0;
+                const echo = echoes[step];
+                const src = echo ? echo.points : null;
+                const factor = echo ? echo.factor : 1;
+                const hasEchoSlice = !!(src && src.length >= dist.start + dist.length);
+                for (let i = 0; i < dist.length; i += 8) {
+                    const dstOff = dist.start + i;
+                    if (hasEchoSlice) {
+                        distributedBuffer[dstOff] = src[dstOff];
+                        distributedBuffer[dstOff + 1] = src[dstOff + 1];
+                        distributedBuffer[dstOff + 2] = src[dstOff + 2];
+                        distributedBuffer[dstOff + 3] = src[dstOff + 3] * factor;
+                        distributedBuffer[dstOff + 4] = src[dstOff + 4] * factor;
+                        distributedBuffer[dstOff + 5] = src[dstOff + 5] * factor;
+                        distributedBuffer[dstOff + 6] = src[dstOff + 6];
+                        distributedBuffer[dstOff + 7] = src[dstOff + 7];
+                    } else {
+                        distributedBuffer[dstOff + 3] = 0;
+                        distributedBuffer[dstOff + 4] = 0;
+                        distributedBuffer[dstOff + 5] = 0;
+                        distributedBuffer[dstOff + 6] = 1;
+                    }
+                }
+            }
+            distributedBuffer._channelDistributions = sourceDists;
+            return distributedBuffer;
         }
         // Channel Delay changes per-DAC timing, not point count. Do NOT emit a
         // concatenated `numEchoes * numPoints` buffer here: downstream point
@@ -1577,7 +1875,149 @@ function wrapChasePhase(rawPhase, cycleLength, playstyle, holdStep = cycleLength
     return ((rawPhase % span) + span) % span;
 }
 
+function matrixDacKey(d) {
+    return d && d.ip !== undefined ? `${d.ip}:${d.channel !== undefined ? d.channel : ''}` : null;
+}
+
+function readSavedMatrixGroups() {
+    try { return (typeof localStorage !== 'undefined' ? JSON.parse(localStorage.getItem('truelazer.matrix.groups') || '[]') : []) || []; }
+    catch { return []; }
+}
+
+// A saved MAtrix group supplies ONLY the output order: which physical DAC
+// sits at which matrix position. The effect's own Groups/Blocks/Wings
+// sliders always win over the GBW stored with the group (the editor copies
+// the saved GBW into the sliders when a group is picked, so they stay
+// editable afterwards instead of being silently overridden per frame).
+//
+// Returns the matrix-ordered DAC list plus both directions of the
+// physical <-> matrix position map. Distribution keys stay PHYSICAL
+// (indexed by the caller's assignedDacs order, which is what the DAC send
+// path slices by); only the step lookup goes through the matrix position.
+// DACs that are not part of the saved group keep the tail positions in
+// their assigned order instead of being dropped.
+function resolveMatrixGroupSelection(assignedDacs = [], params = {}) {
+    const base = Array.isArray(assignedDacs) ? assignedDacs : [];
+    const identity = () => ({
+        assignedDacs: base,
+        params,
+        physicalIndexByMatrix: base.map((_, i) => i),
+        matrixIndexByPhysical: base.map((_, i) => i),
+    });
+    const groupName = params.matrixGroupName || params.matrixGroup || params.groupName || '';
+    if (!groupName) return identity();
+    const groups = readSavedMatrixGroups();
+    const group = groups.find((g) => g && g.name === groupName);
+    if (!group) return identity();
+    const wanted = Array.isArray(group.outputs) ? group.outputs : [];
+
+    const queuesByKey = new Map();
+    base.forEach((dac, physicalIndex) => {
+        const key = matrixDacKey(dac);
+        if (!key) return;
+        if (!queuesByKey.has(key)) queuesByKey.set(key, []);
+        queuesByKey.get(key).push(physicalIndex);
+    });
+    const picked = [];
+    for (const id of wanted) {
+        const queue = queuesByKey.get(String(id));
+        if (queue && queue.length) picked.push(queue.shift());
+    }
+    if (!picked.length) return identity();
+    const pickedSet = new Set(picked);
+    const remaining = base.map((_, i) => i).filter((i) => !pickedSet.has(i));
+    const physicalIndexByMatrix = [...picked, ...remaining];
+    const matrixIndexByPhysical = new Array(base.length).fill(0);
+    physicalIndexByMatrix.forEach((physicalIndex, matrixIndex) => {
+        matrixIndexByPhysical[physicalIndex] = matrixIndex;
+    });
+    return {
+        assignedDacs: physicalIndexByMatrix.map((i) => base[i]),
+        params,
+        physicalIndexByMatrix,
+        matrixIndexByPhysical,
+    };
+}
+
+function applyMatrixChase(points, numPoints, params, time, context = {}) {
+    const { assignedDacs: rawAssignedDacs = [], fps = 30, bpm = 120 } = context;
+    const matrixSelection = resolveMatrixGroupSelection(rawAssignedDacs, params || {});
+    params = matrixSelection.params;
+    const numChannels = (rawAssignedDacs && rawAssignedDacs.length ? rawAssignedDacs.length : 1) || 1;
+    const playstyle = params.playstyle || 'repeat';
+    const speed = Number.isFinite(Number(params.speed)) ? Number(params.speed) : 1;
+    const emptyStep = params.emptyStep !== false;
+    const window = Number.isFinite(Number(params.overlap)) ? Math.max(1, Number(params.overlap)) : 1;
+
+    const chaseClock = params.clock || 'time';
+    const clockRate = chaseClock === 'fps' ? Math.max(1, fps) : chaseClock === 'bpm' ? Math.max(0, bpm) / 60 : 1;
+
+    const info = matrixChannelSteps(numChannels, {
+        groupCount: params.matrixGroupCount ?? params.groupCount ?? 1,
+        blockSize: params.matrixBlockSize ?? params.blockSize ?? 1,
+        wingCount: params.matrixWingCount ?? params.wingCount ?? 1,
+        direction: params.matrixDirection ?? params.direction ?? 'left_to_right',
+    });
+
+    const rawPhase = chasePhaseAt(context, time, info.numSteps, clockRate, speed);
+    const wrappedPlaystyle = playstyle === 'once' ? 'once' : (playstyle === 'bounce' ? 'bounce' : 'loop');
+    // Distribution keys are physical DAC indices; the MAtrix step for a DAC
+    // comes from its matrix position (saved-group order), not its slice key.
+    const matrixIndexForPhysical = (physicalIndex) => {
+        const mapped = matrixSelection.matrixIndexByPhysical[physicalIndex];
+        return Number.isFinite(mapped) ? mapped : physicalIndex;
+    };
+    const intensityFor = (physicalIndex) => {
+        const matrixIndex = matrixIndexForPhysical(physicalIndex);
+        const stepIndex = info.steps[matrixIndex] || 0;
+        const groupId = info.groupIds[matrixIndex] || 0;
+        const realCycleLength = Math.max(1, info.groupCounts[groupId] || 1);
+        const cycleSpan = realCycleLength + (emptyStep ? 1 : 0);
+        const t = wrapChasePhase(rawPhase, cycleSpan, wrappedPlaystyle, realCycleLength - 1);
+        return chaseStepIntensity(stepIndex, t, cycleSpan, window, params.decay);
+    };
+
+    // If input is already per-channel concatenated, modulate each per-DAC slice
+    // in place shape-preservingly. MAtrix only changes which output sees which
+    // step in the ordered sequence; it does NOT override Chase dimmer controls.
+    const sourceDists = points._channelDistributions;
+    if (sourceDists && sourceDists.size > 0) {
+        // Copy only the logical frame: `points` may be the shared oversized
+        // processing buffer when a distributed frame crossed applyEffects passes.
+        const newBuffer = new Float32Array(points.subarray(0, numPoints * 8));
+        for (const [dacIndex, dist] of sourceDists.entries()) {
+            const intensity = intensityFor(dacIndex);
+            for (let i = 0; i < dist.length; i += 8) {
+                const dstOff = dist.start + i;
+                newBuffer[dstOff + 3] *= intensity; newBuffer[dstOff + 4] *= intensity; newBuffer[dstOff + 5] *= intensity;
+                if (intensity < 0.05 || newBuffer[dstOff + 6] > 0.5) { newBuffer[dstOff + 6] = 1; newBuffer[dstOff + 3] = 0; newBuffer[dstOff + 4] = 0; newBuffer[dstOff + 5] = 0; }
+            }
+        }
+        newBuffer._channelDistributions = sourceDists;
+        return newBuffer;
+    }
+
+    const totalPoints = numPoints * numChannels;
+    const newBuffer = new Float32Array(totalPoints * 8);
+    const distributions = new Map();
+
+    for (let dacIndex = 0; dacIndex < numChannels; dacIndex++) {
+        const intensity = intensityFor(dacIndex);
+        const startOffset = dacIndex * numPoints * 8;
+        for (let i = 0; i < numPoints; i++) {
+            const srcOff = i * 8; const dstOff = startOffset + i * 8;
+            newBuffer.set(points.subarray(srcOff, srcOff + 8), dstOff);
+            newBuffer[dstOff + 3] *= intensity; newBuffer[dstOff + 4] *= intensity; newBuffer[dstOff + 5] *= intensity;
+            if (intensity < 0.05 || newBuffer[dstOff + 6] > 0.5) { newBuffer[dstOff + 6] = 1; newBuffer[dstOff + 3] = 0; newBuffer[dstOff + 4] = 0; newBuffer[dstOff + 5] = 0; }
+        }
+        distributions.set(dacIndex, { start: startOffset, length: numPoints * 8 });
+    }
+    newBuffer._channelDistributions = distributions;
+    return newBuffer;
+}
+
 export function applyChase(points, numPoints, params, time, context = {}) {
+    if ((params.matrixMode || params.useMatrix) && (params.mode === 'channel' || params.mode == null)) return applyMatrixChase(points, numPoints, params, time, context);
     const { mode = 'segment', steps: paramSteps, decay, speed, overlap, emptyStep, direction, useCustomOrder, customOrder, playstyle = 'loop', clock: chaseClock = 'time' } = params;
     const { assignedDacs, fps = 30, bpm = 120 } = context;
 
@@ -1599,34 +2039,42 @@ export function applyChase(points, numPoints, params, time, context = {}) {
         const overlapWidth = Number.isFinite(overlap) ? Math.max(1, overlap) : 1;
         const window = Math.max(0.5, Math.min(overlapWidth, steps / 2));
 
+        // Slice-local when distributed: steps and bridges restart per DAC
+        // slice instead of walking across the concatenation.
+        const chaseSegments = (points._channelDistributions && points._channelDistributions.size > 0)
+            ? Array.from(points._channelDistributions.values()).map((d) => ({ start: d.start, numPoints: Math.floor(d.length / 8) }))
+            : [{ start: 0, numPoints }];
+
         const newPoints = new Float32Array(numPoints * 8);
-        for (let i = 0; i < numPoints; i++) {
-            const stepIndex = chaseSegmentStep(i / numPoints, steps, direction);
-            const intensity = chaseStepIntensity(stepIndex, t, steps, window, decay);
+        for (const segment of chaseSegments) {
+            for (let i = 0; i < segment.numPoints; i++) {
+                const stepIndex = chaseSegmentStep(i / segment.numPoints, steps, direction);
+                const intensity = chaseStepIntensity(stepIndex, t, steps, window, decay);
 
-            const off = i * 8;
-            newPoints.set(points.subarray(off, off + 8), off);
+                const off = segment.start + i * 8;
+                newPoints.set(points.subarray(off, off + 8), off);
 
-            newPoints[off + 3] *= intensity; newPoints[off + 4] *= intensity; newPoints[off + 5] *= intensity;
+                newPoints[off + 3] *= intensity; newPoints[off + 4] *= intensity; newPoints[off + 5] *= intensity;
 
-            // Preserve blanking if the current point is already blanked (e.g. a
-            // Mirror bridge) and blank the fully-unlit tail of each step.
-            if (intensity < 0.05 || points[off + 6] > 0.5) {
-                newPoints[off + 6] = 1;
-                newPoints[off + 3] = 0; newPoints[off + 4] = 0; newPoints[off + 5] = 0;
-            }
-
-            // 2-POINT BLANKING BRIDGE for chase step transitions: never draw a
-            // lit line between two spatial steps that are in different states.
-            if (i > 0) {
-                const prevStepIndex = chaseSegmentStep((i - 1) / numPoints, steps, direction);
-                if (prevStepIndex !== stepIndex) {
+                // Preserve blanking if the current point is already blanked (e.g. a
+                // Mirror bridge) and blank the fully-unlit tail of each step.
+                if (intensity < 0.05 || points[off + 6] > 0.5) {
                     newPoints[off + 6] = 1;
                     newPoints[off + 3] = 0; newPoints[off + 4] = 0; newPoints[off + 5] = 0;
+                }
 
-                    const prevOff = (i - 1) * 8;
-                    newPoints[prevOff + 6] = 1;
-                    newPoints[prevOff + 3] = 0; newPoints[prevOff + 4] = 0; newPoints[prevOff + 5] = 0;
+                // 2-POINT BLANKING BRIDGE for chase step transitions: never draw a
+                // lit line between two spatial steps that are in different states.
+                if (i > 0) {
+                    const prevStepIndex = chaseSegmentStep((i - 1) / segment.numPoints, steps, direction);
+                    if (prevStepIndex !== stepIndex) {
+                        newPoints[off + 6] = 1;
+                        newPoints[off + 3] = 0; newPoints[off + 4] = 0; newPoints[off + 5] = 0;
+
+                        const prevOff = segment.start + (i - 1) * 8;
+                        newPoints[prevOff + 6] = 1;
+                        newPoints[prevOff + 3] = 0; newPoints[prevOff + 4] = 0; newPoints[prevOff + 5] = 0;
+                    }
                 }
             }
         }
@@ -1676,7 +2124,9 @@ export function applyChase(points, numPoints, params, time, context = {}) {
         // other channel's echoes ("double delay" / trailing shapes within a channel).
         const sourceDists = points._channelDistributions;
         if (sourceDists && sourceDists.size > 0) {
-            const newBuffer = new Float32Array(points);
+            // Copy only the logical frame: `points` may be the shared oversized
+            // processing buffer when a distributed frame crossed applyEffects passes.
+            const newBuffer = new Float32Array(points.subarray(0, numPoints * 8));
             for (const [dacIndex, dist] of sourceDists.entries()) {
                 const stepIndex = channelStepMap.get(dacIndex) || 0;
                 const intensity = chaseStepIntensity(stepIndex, t, cycleSpan, window, decay);

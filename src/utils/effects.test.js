@@ -545,6 +545,131 @@ describe('applyChase driving clock (time / fps / bpm)', () => {
   });
 });
 
+describe('MAtrix channel-mode chase/delay', () => {
+  const dac = (channel) => ({ ip: '10.0.0.1', channel });
+  const frame1 = () => ({
+    points: new Float32Array([0, 0, 0, 255, 255, 255, 0, 0]),
+    isTypedArray: true,
+  });
+  const litIndices = (result) => {
+    const out = [];
+    for (const [dacIndex, dist] of result.points._channelDistributions.entries()) {
+      if (result.points[dist.start + 3] >= 254) out.push(dacIndex);
+    }
+    return out.sort((a, b) => a - b);
+  };
+  const matrixChase = (instanceId, params) => [{
+    id: 'chase',
+    instanceId,
+    params: {
+      mode: 'channel', matrixMode: true, emptyStep: false, decay: 0, speed: 1,
+      overlap: 1, clock: 'time', matrixDirection: 'left_to_right', ...params,
+    },
+  }];
+
+  it('wings=2 pairs mirrored channels: ch1+ch16 first, ch8+ch9 last', () => {
+    const assignedDacs = Array.from({ length: 16 }, (_, i) => dac(i + 1));
+    const at = (chaseTime) => litIndices(applyEffects(
+      frame1(),
+      matrixChase('mx-wings', { matrixGroupCount: 1, matrixBlockSize: 1, matrixWingCount: 2 }),
+      { assignedDacs, chaseTime, time: 0, effectStates: new Map() },
+    ));
+    expect(at(0)).toEqual([0, 15]);
+    expect(at(1)).toEqual([1, 14]);
+    expect(at(7)).toEqual([7, 8]);
+  });
+
+  it('saved group supplies output order only; effect sliders win over saved GBW', () => {
+    const previousStorage = globalThis.localStorage;
+    globalThis.localStorage = {
+      getItem: (key) => (key === 'truelazer.matrix.groups'
+        ? JSON.stringify([{
+          name: 'Rev',
+          outputs: ['10.0.0.1:2', '10.0.0.1:1', '10.0.0.1:4', '10.0.0.1:3'],
+          groupCount: 1, blockSize: 1, wingCount: 1,
+        }])
+        : null),
+      setItem: () => {},
+    };
+    try {
+      const assignedDacs = [dac(1), dac(2), dac(3), dac(4)];
+      const at = (chaseTime) => litIndices(applyEffects(
+        frame1(),
+        // Slider says Wings=2 even though the saved group stored Wings=1;
+        // the saved order [ch2,ch1,ch4,ch3] maps physical DACs to matrix
+        // positions, so step 0 lands on ch2+ch3 (physical indices 1,2).
+        matrixChase('mx-saved', { matrixGroupName: 'Rev', matrixGroupCount: 1, matrixBlockSize: 1, matrixWingCount: 2 }),
+        { assignedDacs, chaseTime, time: 0, effectStates: new Map() },
+      ));
+      expect(at(0)).toEqual([1, 2]);
+      expect(at(1)).toEqual([0, 3]);
+    } finally {
+      if (previousStorage === undefined) delete globalThis.localStorage;
+      else globalThis.localStorage = previousStorage;
+    }
+  });
+
+  it('modulates existing per-DAC slices in place under wings pairing', () => {
+    // A channel-mode Delay ahead of the Chase in the same effect stack
+    // produces one distinct slice per DAC (echo markers 0.4/0.3/0.2/0.1);
+    // the matrix Chase must dim those slices by wing step without moving
+    // content between physical outputs or duplicating slices.
+    const effectStates = new Map();
+    const assignedDacs = [dac(1), dac(2), dac(3), dac(4)];
+    const context = { effectStates, assignedDacs, chaseTime: 0, time: 0 };
+    const delayOnly = [{
+      id: 'delay', instanceId: 'mx-pre-delay',
+      params: { mode: 'channel', delayAmount: 1 / 30, decay: 1, delayDirection: 'left_to_right' },
+    }];
+    const marker = (x) => ({ points: new Float32Array([x, 0, 0, 255, 255, 255, 0, 0]), isTypedArray: true });
+
+    applyEffects(marker(0.1), delayOnly, context);
+    applyEffects(marker(0.2), delayOnly, context);
+    applyEffects(marker(0.3), delayOnly, context);
+    const result = applyEffects(marker(0.4), [
+      ...delayOnly,
+      ...matrixChase('mx-slices', { matrixGroupCount: 1, matrixBlockSize: 1, matrixWingCount: 2 }),
+    ], context);
+
+    const dists = result.points._channelDistributions;
+    expect(result.points.length / 8).toBe(4); // one 1-point slice per DAC, no duplication
+    expect(litIndices(result)).toEqual([0, 3]);
+    expect(dists.size).toBe(4);
+    // Content stays with its physical DAC (dac4 still shows its oldest
+    // echo); only the chase dimmer is distributed by the matrix.
+    expect(result.points[dists.get(0).start]).toBeCloseTo(0.4);
+    expect(result.points[dists.get(3).start]).toBeCloseTo(0.1);
+    expect(result.points[dists.get(1).start]).toBeCloseTo(0.3);
+    expect(result.points[dists.get(1).start + 6]).toBe(1);
+  });
+
+  it('delay channel mode shares echo timing across wing partners', () => {
+    const effectStates = new Map();
+    const effects = [{
+      id: 'delay',
+      instanceId: 'd-matrix',
+      params: {
+        mode: 'channel', matrixMode: true, delayAmount: 1 / 30, decay: 1,
+        matrixGroupCount: 1, matrixBlockSize: 1, matrixWingCount: 2, matrixDirection: 'left_to_right',
+      },
+    }];
+    const context = { effectStates, assignedDacs: [dac(1), dac(2), dac(3), dac(4)] };
+    const marker = (x) => ({ points: new Float32Array([x, 0, 0, 255, 255, 255, 0, 0]), isTypedArray: true });
+
+    applyEffects(marker(0.1), effects, context);
+    applyEffects(marker(0.2), effects, context);
+    const result = applyEffects(marker(0.3), effects, context);
+    const dists = result.points._channelDistributions;
+
+    // Wings=2 steps are [0,1,1,0]: DACs 1+4 show the current frame,
+    // DACs 2+3 show the previous frame's echo.
+    expect(result.points[dists.get(0).start]).toBeCloseTo(0.3);
+    expect(result.points[dists.get(3).start]).toBeCloseTo(0.3);
+    expect(result.points[dists.get(1).start]).toBeCloseTo(0.2);
+    expect(result.points[dists.get(2).start]).toBeCloseTo(0.2);
+  });
+});
+
 describe('applyDelay channel mode regression', () => {
   const mockFrame = (points) => ({
     points: new Float32Array(points.flatMap(p => [p.x, p.y, 0, 255, 255, 255, 0, 0])),
@@ -720,6 +845,444 @@ describe('applyDelay channel mode regression', () => {
     expect(dists.get(0).start).toBeGreaterThan(0);
     // C, which was not part of the saved order, trails behind the known channels.
     expect(dists.get(2).start).toBeGreaterThan(dists.get(0).start);
+  });
+
+  it('should keep point count when channel delay and chase run in separate applyEffects passes', () => {
+    // App.jsx applies clip, layer and master effects as separate
+    // applyEffects() calls. The per-channel distribution map must survive
+    // that hand-off; otherwise the next channel effect treats the
+    // concatenated slices as one frame and replicates it per DAC (N^2 blowup).
+    const effectStates = new Map();
+    const delay = { id: 'delay', instanceId: 'dx1', params: { mode: 'channel', delayAmount: 1 / 30, decay: 1.0, delayDirection: 'left_to_right' } };
+    const chase = { id: 'chase', instanceId: 'cx1', params: { mode: 'channel', steps: 2, decay: 0.8, speed: 1, overlap: 1, emptyStep: false, direction: 'left_to_right' } };
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 0 }, { x: -1, y: 0 }, { x: 0.5, y: 0 }]);
+    const context = { effectStates, assignedDacs: ['a', 'b'], progress: 0.5, time: 100, syncSettings: {} };
+
+    for (let i = 0; i < 3; i++) applyEffects(frame, [delay], context);
+    const afterDelay = applyEffects(frame, [delay], context);
+    expect(afterDelay.points.length / 8).toBe(8);
+    expect(afterDelay.points._channelDistributions.size).toBe(2);
+
+    const result = applyEffects(afterDelay, [chase], context);
+    const buf = result.points;
+    expect(buf.length / 8).toBe(8);
+    expect(buf._channelDistributions.size).toBe(2);
+    expect(buf._channelDistributions.get(0)).toEqual({ start: 0, length: 32 });
+    expect(buf._channelDistributions.get(1)).toEqual({ start: 32, length: 32 });
+    expect(buf[0 + 6]).toBe(1);   // dac0 slice blanked by chase
+    expect(buf[32 + 6]).toBe(0);  // dac1 slice stays lit
+  });
+
+  it('should keep point count when channel chase runs before channel delay in one pass', () => {
+    const effectStates = new Map();
+    const delay = { id: 'delay', instanceId: 'dx2', params: { mode: 'channel', delayAmount: 1 / 30, decay: 1.0, delayDirection: 'left_to_right' } };
+    const chase = { id: 'chase', instanceId: 'cx2', params: { mode: 'channel', decay: 0, speed: 1, overlap: 1, emptyStep: false, direction: 'left_to_right' } };
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 0 }]);
+    const context = { effectStates, assignedDacs: ['a', 'b', 'c', 'd'], chaseTime: 0, time: 0, syncSettings: {} };
+
+    let result;
+    for (let i = 0; i < 4; i++) result = applyEffects(frame, [chase, delay], context);
+
+    // 4 DACs x 2 points: chase must not be re-replicated by the delay.
+    expect(result.points.length / 8).toBe(8);
+    const dists = result.points._channelDistributions;
+    expect(dists.size).toBe(4);
+    for (const dist of dists.values()) expect(dist.length).toBe(16);
+    // DAC 0 (delay step 0, chase step 0) shows the current chased slice.
+    expect(result.points[dists.get(0).start]).toBeCloseTo(1);
+    expect(result.points[dists.get(0).start + 3]).toBe(255);
+  });
+
+  it('should keep point count when channel delay follows channel chase in a separate pass', () => {
+    const effectStates = new Map();
+    const delay = { id: 'delay', instanceId: 'dx3', params: { mode: 'channel', delayAmount: 1 / 30, decay: 1.0, delayDirection: 'left_to_right' } };
+    const chase = { id: 'chase', instanceId: 'cx3', params: { mode: 'channel', decay: 0, speed: 1, overlap: 1, emptyStep: false, direction: 'left_to_right' } };
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 0 }]);
+    const context = { effectStates, assignedDacs: ['a', 'b', 'c', 'd'], chaseTime: 0, time: 0, syncSettings: {} };
+
+    const afterChase = applyEffects(frame, [chase], context);
+    expect(afterChase.points.length / 8).toBe(8);
+
+    const result = applyEffects(afterChase, [delay], context);
+    expect(result.points.length / 8).toBe(8);
+    const dists = result.points._channelDistributions;
+    expect(dists.size).toBe(4);
+    for (const dist of dists.values()) expect(dist.length).toBe(16);
+    // DAC 0 (delay step 0) shows the current slice; later DACs wait on
+    // history that was recorded in single-frame layout, so they blank.
+    expect(result.points[dists.get(0).start + 3]).toBe(255);
+    expect(result.points[dists.get(1).start + 3]).toBe(0);
+  });
+});
+
+describe('slice-local dispatch on distributed buffers (Phase 1)', () => {
+  const mockFrame = (points) => ({
+    points: new Float32Array(points.flatMap(p => [p.x, p.y, 0, 255, 255, 255, 0, 0])),
+    isTypedArray: true
+  });
+  const delayChannel = (instanceId) => ({
+    id: 'delay', instanceId,
+    params: { mode: 'channel', delayAmount: 1 / 30, decay: 1, delayDirection: 'left_to_right' },
+  });
+  const chaseChannel = (instanceId) => ({
+    id: 'chase', instanceId,
+    params: { mode: 'channel', emptyStep: false, decay: 0, speed: 1, overlap: 1, direction: 'left_to_right' },
+  });
+  const frame4 = () => mockFrame([{ x: 1, y: 0 }, { x: 0.5, y: 0 }, { x: -0.5, y: 0 }, { x: -1, y: 0 }]);
+
+  it('rainbow gradient rebases per slice instead of spanning the concatenation', () => {
+    const context = { effectStates: new Map(), assignedDacs: ['a', 'b'], time: 0 };
+    const color = { id: 'color', instanceId: 'p1-rainbow', params: { mode: 'rainbow', rainbowSpread: 1, cycleSpeed: 0, rainbowOffset: 0 } };
+    let result;
+    for (let i = 0; i < 4; i++) result = applyEffects(frame4(), [delayChannel('p1-rd'), color], context);
+
+    const dists = result.points._channelDistributions;
+    expect(dists.size).toBe(2);
+    // Both slices start the gradient at red and match index-for-index.
+    for (let j = 0; j < 4; j++) {
+      const a = dists.get(0).start + j * 8;
+      const b = dists.get(1).start + j * 8;
+      expect([result.points[b + 3], result.points[b + 4], result.points[b + 5]])
+        .toEqual([result.points[a + 3], result.points[a + 4], result.points[a + 5]]);
+    }
+    expect(result.points[dists.get(1).start + 3]).toBe(255);
+    expect(result.points[dists.get(1).start + 4]).toBe(0);
+  });
+
+  it('blanking cuts restart per slice', () => {
+    const context = { effectStates: new Map(), assignedDacs: ['a', 'b'], time: 0 };
+    const blanking = { id: 'blanking', instanceId: 'p1-blank', params: { blankingInterval: 2, spacing: 0, position: 1 } };
+    let result;
+    for (let i = 0; i < 4; i++) result = applyEffects(frame4(), [delayChannel('p1-bd'), blanking], context);
+
+    const dists = result.points._channelDistributions;
+    for (const dacIndex of [0, 1]) {
+      const flags = [];
+      for (let j = 0; j < 4; j++) flags.push(result.points[dists.get(dacIndex).start + j * 8 + 6]);
+      expect(flags).toEqual([0, 1, 0, 1]);
+    }
+  });
+
+  it('segment chase steps restart per slice', () => {
+    const context = { effectStates: new Map(), assignedDacs: ['a', 'b'], chaseTime: 0, time: 0 };
+    const chaseSeg = {
+      id: 'chase', instanceId: 'p1-seg',
+      params: { mode: 'segment', steps: 2, decay: 0, speed: 1, overlap: 1, direction: 'left_to_right', clock: 'time', playstyle: 'repeat' },
+    };
+    let result;
+    for (let i = 0; i < 4; i++) result = applyEffects(frame4(), [delayChannel('p1-sd'), chaseSeg], context);
+
+    const dists = result.points._channelDistributions;
+    // Step 0 is lit in BOTH slices; a global walk would blank slice 1 entirely.
+    expect(result.points[dists.get(0).start + 3]).toBe(255);
+    expect(result.points[dists.get(1).start + 3]).toBe(255);
+    expect(result.points[dists.get(1).start + 6]).toBe(0);
+  });
+
+  it('segment delay reads echoes from each slice', () => {
+    const context = { effectStates: new Map(), assignedDacs: ['a', 'b'], chaseTime: 0, time: 0 };
+    const delaySeg = {
+      id: 'delay', instanceId: 'p1-segdelay',
+      params: { mode: 'segment', steps: 2, delayAmount: 1 / 30, decay: 1, delayDirection: 'left_to_right' },
+    };
+    const marker = (v) => mockFrame(Array.from({ length: 6 }, (_, i) => ({ x: v + i * 0.1, y: 0 })));
+    let result;
+    for (const v of [0, 0.1, 0.2, 0.3]) result = applyEffects(marker(v), [chaseChannel('p1-segchase'), delaySeg], context);
+
+    expect(result.points.length / 8).toBe(12);
+    const dists = result.points._channelDistributions;
+    expect(dists.size).toBe(2);
+    // Slice-local step 1 (local point 3) shows the PREVIOUS frame's slice.
+    expect(result.points[dists.get(0).start + 3 * 8]).toBeCloseTo(0.5);
+    expect(result.points[dists.get(0).start]).toBeCloseTo(0.3);
+  });
+
+  it('frame delay concatenates echoes per slice and rebuilds distributions', () => {
+    const context = { effectStates: new Map(), assignedDacs: ['a', 'b'], chaseTime: 0, time: 0 };
+    const delayFrame = {
+      id: 'delay', instanceId: 'p1-framedelay',
+      params: { mode: 'frame', steps: 2, delayAmount: 1 / 30, decay: 1 },
+    };
+    const frame2 = () => mockFrame([{ x: 1, y: 0 }, { x: 0, y: 0 }]);
+    let result;
+    for (let i = 0; i < 3; i++) result = applyEffects(frame2(), [chaseChannel('p1-framechase'), delayFrame], context);
+
+    // Per slice: echo0 (2pts) + bridge (1pt) + echo1 (2pts) = 5 points.
+    expect(result.points.length / 8).toBe(10);
+    const dists = result.points._channelDistributions;
+    expect(dists.size).toBe(2);
+    expect(dists.get(0).length).toBe(40);
+    expect(dists.get(1)).toEqual({ start: 40, length: 40 });
+    // Slice 1 starts with its OWN current frame point, echo 1 is blank-led.
+    expect(result.points[dists.get(1).start]).toBeCloseTo(1);
+    expect(result.points[dists.get(1).start + 24 + 6]).toBe(1);
+  });
+});
+
+describe('MAtrix phase distribution on animated effects (Phase 2)', () => {
+  const mockFrame = (points) => ({
+    points: new Float32Array(points.flatMap(p => [p.x, p.y, 0, 255, 255, 255, 0, 0])),
+    isTypedArray: true
+  });
+  const dacs4 = ['a', 'b', 'c', 'd'];
+  const sliceStart = (result, i) => result.points._channelDistributions.get(i).start;
+  const matrixParams = { matrixMode: true, matrixGroupCount: 1, matrixBlockSize: 1, matrixWingCount: 2, matrixDirection: 'left_to_right' };
+
+  it('rotate distributes per DAC and offsets angle by wing-paired phase', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 1 }]);
+    const result = applyEffects(frame, [{
+      id: 'rotate', instanceId: 'mx-rot',
+      params: { angle: 0, speed: 0, direction: 'CW', ...matrixParams },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    expect(result.points.length / 8).toBe(8);
+    expect(result.points._channelDistributions.size).toBe(4);
+    // Wings=2 phases [0, .5, .5, 0] -> rotations [0, 180, 180, 0] degrees.
+    const xs = [0, 1, 2, 3].map((i) => result.points[sliceStart(result, i)]);
+    expect(xs[0]).toBeCloseTo(1);
+    expect(xs[1]).toBeCloseTo(-1);
+    expect(xs[2]).toBeCloseTo(-1);
+    expect(xs[3]).toBeCloseTo(1);
+  });
+
+  it('wave shifts phase per wing pair', () => {
+    const frame = mockFrame([{ x: 0.5, y: 0 }, { x: 0, y: 0 }]);
+    const result = applyEffects(frame, [{
+      id: 'wave', instanceId: 'mx-wave',
+      params: { amplitude: 0.1, frequency: Math.PI, speed: 0, direction: 'x', ...matrixParams },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    const ys = [0, 1, 2, 3].map((i) => result.points[sliceStart(result, i) + 1]);
+    expect(ys[0]).toBeCloseTo(0.1);
+    expect(ys[1]).toBeCloseTo(-0.1);
+    expect(ys[2]).toBeCloseTo(-0.1);
+    expect(ys[3]).toBeCloseTo(0.1);
+  });
+
+  it('noise shifts its time phase per step', () => {
+    const frame = mockFrame([{ x: 0, y: 0 }, { x: 0, y: 0 }]);
+    const result = applyEffects(frame, [{
+      id: 'noise', instanceId: 'mx-noise',
+      params: { amplitude: 0.1, scale: 10, speed: 0, seed: 0, ...matrixParams, matrixWingCount: 1 },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    // Wings=1 phases [0, .25, .5, .75]; DAC1 t = PI/2 -> x displacement ~0.0448.
+    expect(result.points[sliceStart(result, 0)]).toBeCloseTo(0);
+    expect(Math.abs(result.points[sliceStart(result, 1)] - 0.0448)).toBeLessThan(0.002);
+  });
+
+  it('rainbow color offsets hue per DAC slice', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 0 }]);
+    const result = applyEffects(frame, [{
+      id: 'color', instanceId: 'mx-color',
+      params: { mode: 'rainbow', rainbowSpread: 1, cycleSpeed: 0, rainbowOffset: 0, ...matrixParams, matrixWingCount: 1 },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    expect(result.points.length / 8).toBe(8);
+    const rgb = (i) => [3, 4, 5].map((o) => result.points[sliceStart(result, i) + o]);
+    expect(rgb(0)).toEqual([255, 0, 0]);
+    expect(rgb(2)).toEqual([0, 255, 255]);
+  });
+
+  it('strobe travels across wing pairs', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 0 }]);
+    const result = applyEffects(frame, [{
+      id: 'strobe', instanceId: 'mx-strobe',
+      params: { strobeSpeed: 100, strobeAmount: 0.5, ...matrixParams },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    // Phases [0, .5, .5, 0]: paired slices blank together at t=0.
+    const flags = [0, 1, 2, 3].map((i) => result.points[sliceStart(result, i) + 6]);
+    expect(flags).toEqual([1, 0, 0, 1]);
+  });
+
+  it('move bounce offsets by matrix phase', () => {
+    const frame = mockFrame([{ x: 0.2, y: 0 }, { x: 0, y: 0 }]);
+    const result = applyEffects(frame, [{
+      id: 'move', instanceId: 'mx-move',
+      params: { speedX: 0, speedY: 0, sizeX: 1, sizeY: 1, ...matrixParams },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    expect(result.points[sliceStart(result, 0)]).toBeCloseTo(0.2);
+    expect(result.points[sliceStart(result, 1)]).toBeCloseTo(-0.2);
+    expect(result.points[sliceStart(result, 3)]).toBeCloseTo(0.2);
+  });
+
+  it('saved group order maps phases to physical DACs (sliders still win)', () => {
+    const previousStorage = globalThis.localStorage;
+    const dacObj = (channel) => ({ ip: '10.0.0.1', channel });
+    globalThis.localStorage = {
+      getItem: (key) => (key === 'truelazer.matrix.groups'
+        ? JSON.stringify([{
+          name: 'Rev',
+          outputs: ['10.0.0.1:2', '10.0.0.1:1', '10.0.0.1:4', '10.0.0.1:3'],
+          groupCount: 1, blockSize: 1, wingCount: 1,
+        }])
+        : null),
+      setItem: () => {},
+    };
+    try {
+      const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 1 }]);
+      const result = applyEffects(frame, [{
+        id: 'rotate', instanceId: 'mx-rot-saved',
+        params: { angle: 0, speed: 0, direction: 'CW', ...matrixParams, matrixGroupName: 'Rev' },
+      }], { assignedDacs: [dacObj(1), dacObj(2), dacObj(3), dacObj(4)], time: 0, effectStates: new Map() });
+
+      // Saved order [ch2,ch1,ch4,ch3] + Wings=2 (slider wins over saved
+      // wingCount=1): phase 0 lands on physical ch2+ch3 (indices 1,2).
+      const xs = [0, 1, 2, 3].map((i) => result.points[sliceStart(result, i)]);
+      expect(xs[0]).toBeCloseTo(-1);
+      expect(xs[1]).toBeCloseTo(1);
+      expect(xs[2]).toBeCloseTo(1);
+      expect(xs[3]).toBeCloseTo(-1);
+    } finally {
+      if (previousStorage === undefined) delete globalThis.localStorage;
+      else globalThis.localStorage = previousStorage;
+    }
+  });
+
+  it('does not distribute in preview context', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 1 }]);
+    const result = applyEffects(frame, [{
+      id: 'rotate', instanceId: 'mx-rot-preview',
+      params: { angle: 0, speed: 0, direction: 'CW', ...matrixParams },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map(), forPreview: true });
+
+    expect(result.points.length / 8).toBe(2);
+    expect(result.points._channelDistributions).toBeUndefined();
+    expect(result.points[0]).toBeCloseTo(1);
+  });
+
+  it('reuses an existing distribution instead of re-spreading the buffer', () => {
+    const context = { effectStates: new Map(), assignedDacs: dacs4, chaseTime: 0, time: 0 };
+    const delayChannel = {
+      id: 'delay', instanceId: 'mx-rd',
+      params: { mode: 'channel', delayAmount: 1 / 30, decay: 1, delayDirection: 'left_to_right' },
+    };
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 0 }]);
+    let result;
+    for (let i = 0; i < 3; i++) {
+      result = applyEffects(frame, [
+        delayChannel,
+        { id: 'rotate', instanceId: 'mx-rot-reuse', params: { angle: 0, speed: 0, direction: 'CW', ...matrixParams } },
+      ], context);
+    }
+    // Delay already made 4 slices of 2 points; rotate must not multiply again.
+    expect(result.points.length / 8).toBe(8);
+    expect(result.points._channelDistributions.size).toBe(4);
+  });
+
+  it('phase size scales the spread across channels', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 1 }]);
+    const result = applyEffects(frame, [{
+      id: 'rotate', instanceId: 'mx-rot-size',
+      params: { angle: 0, speed: 0, direction: 'CW', ...matrixParams, matrixPhaseSize: 0.5 },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    // Wings=2 step fractions [0,.5,.5,0] halved by Phase Size -> rotations
+    // [0, 90, 90, 0] degrees instead of [0, 180, 180, 0].
+    expect(result.points[sliceStart(result, 1)]).toBeCloseTo(0);
+    expect(result.points[sliceStart(result, 1) + 1]).toBeCloseTo(1);
+    expect(result.points[sliceStart(result, 0)]).toBeCloseTo(1);
+  });
+
+  it('low/high limit the phase range instead of spreading the full cycle', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 1 }]);
+    const result = applyEffects(frame, [{
+      id: 'rotate', instanceId: 'mx-rot-range',
+      params: { angle: 0, speed: 0, direction: 'CW', ...matrixParams, matrixLow: 0, matrixHigh: 0.25 },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    // Step fraction .5 mapped into [0, .25] -> offset .125 cycles = 45 degrees.
+    expect(result.points[sliceStart(result, 1)]).toBeCloseTo(Math.SQRT1_2);
+    expect(result.points[sliceStart(result, 1) + 1]).toBeCloseTo(Math.SQRT1_2);
+    expect(result.points[sliceStart(result, 0)]).toBeCloseTo(1);
+  });
+
+  it('phase adds a base offset to every slice', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 1 }]);
+    const result = applyEffects(frame, [{
+      id: 'rotate', instanceId: 'mx-rot-phase',
+      params: { angle: 0, speed: 0, direction: 'CW', ...matrixParams, matrixPhase: 0.25, matrixPhaseSize: 0 },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    // Size 0 collapses the spread; the .25 base phase rotates every slice 90 degrees.
+    for (let i = 0; i < 4; i++) {
+      expect(result.points[sliceStart(result, i)]).toBeCloseTo(0);
+      expect(result.points[sliceStart(result, i) + 1]).toBeCloseTo(1);
+    }
+  });
+
+  it('high limits the rainbow spread across channels', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 0 }]);
+    const result = applyEffects(frame, [{
+      id: 'color', instanceId: 'mx-color-range',
+      params: { mode: 'rainbow', rainbowSpread: 1, cycleSpeed: 0, rainbowOffset: 0, ...matrixParams, matrixWingCount: 1, matrixHigh: 0.25 },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    const rgb = (i) => [3, 4, 5].map((o) => result.points[sliceStart(result, i) + o]);
+    expect(rgb(0)).toEqual([255, 0, 0]);
+    // DAC4 step fraction .75 mapped into [0,.25] -> hue offset .1875 (sector 1).
+    expect(rgb(3)).toEqual([223, 255, 0]);
+  });
+
+  it('form sine eases the spread instead of stepping linearly', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 1 }]);
+    const result = applyEffects(frame, [{
+      id: 'rotate', instanceId: 'mx-rot-sine',
+      params: { angle: 0, speed: 0, direction: 'CW', ...matrixParams, matrixWingCount: 1, matrixForm: 'sine' },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    // Step fractions [0,.25,.5,.75] shaped by sine -> [0,.5,1,.5] cycles
+    // -> rotations [0, 180, 360, 180] degrees (linear would give 90/270).
+    const xs = [0, 1, 2, 3].map((i) => result.points[sliceStart(result, i)]);
+    expect(xs[0]).toBeCloseTo(1);
+    expect(xs[1]).toBeCloseTo(-1);
+    expect(xs[2]).toBeCloseTo(1);
+    expect(xs[3]).toBeCloseTo(-1);
+  });
+
+  it('form square snaps channels to the two extremes', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 1 }]);
+    const result = applyEffects(frame, [{
+      id: 'rotate', instanceId: 'mx-rot-square',
+      params: { angle: 0, speed: 0, direction: 'CW', ...matrixParams, matrixWingCount: 1, matrixForm: 'square', matrixHigh: 0.5 },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    // Square snaps the second half to the High extreme (0.5 cycle = 180 degrees).
+    const xs = [0, 1, 2, 3].map((i) => result.points[sliceStart(result, i)]);
+    expect(xs[0]).toBeCloseTo(1);
+    expect(xs[1]).toBeCloseTo(1);
+    expect(xs[2]).toBeCloseTo(-1);
+    expect(xs[3]).toBeCloseTo(-1);
+  });
+
+  it('form triangle peaks at mid-cycle', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 1 }]);
+    const assignedDacs8 = Array.from({ length: 8 }, (_, i) => `dac${i}`);
+    const result = applyEffects(frame, [{
+      id: 'rotate', instanceId: 'mx-rot-tri',
+      params: { angle: 0, speed: 0, direction: 'CW', ...matrixParams, matrixWingCount: 1, matrixForm: 'triangle' },
+    }], { assignedDacs: assignedDacs8, time: 0, effectStates: new Map() });
+
+    // Step 1 fraction 1/8 shaped to 1/4 cycle -> 90 degree rotation.
+    expect(result.points[sliceStart(result, 1)]).toBeCloseTo(0);
+    expect(result.points[sliceStart(result, 1) + 1]).toBeCloseTo(1);
+    // Step 4 fraction 1/2 shaped to 1 -> full cycle, back to identity.
+    expect(result.points[sliceStart(result, 4)]).toBeCloseTo(1);
+  });
+
+  it('form ramp_down reverses the spread direction', () => {
+    const frame = mockFrame([{ x: 1, y: 0 }, { x: 0, y: 1 }]);
+    const result = applyEffects(frame, [{
+      id: 'rotate', instanceId: 'mx-rot-rampdown',
+      params: { angle: 0, speed: 0, direction: 'CW', ...matrixParams, matrixWingCount: 1, matrixForm: 'ramp_down' },
+    }], { assignedDacs: dacs4, time: 0, effectStates: new Map() });
+
+    // DAC2 fraction .25 shaped to .75 cycles -> 270 degrees (y = -1).
+    expect(result.points[sliceStart(result, 1) + 1]).toBeCloseTo(-1);
+    // DAC1 fraction 0 shaped to 1 -> full cycle, still +x.
+    expect(result.points[sliceStart(result, 0)]).toBeCloseTo(1);
   });
 });
 

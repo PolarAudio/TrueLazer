@@ -60,7 +60,76 @@ export function clipBlockStyle(cue) {
     };
 }
 
+/** Type default matching the `.timeline-block.ilda` / `.timeline-block.generator` CSS. */
+export function defaultClipColor(cue) {
+    return cue?.type === 'GENERATOR' ? '#ffd400' : '#0089ff';
+}
+
 /** A representative colour for a cue, for pickers and swatches. */
-export function cueColorOrDefault(cue, fallback = '#0089ff') {
-    return (cue && cue.color) || fallback;
+export function cueColorOrDefault(cue, fallback) {
+    if (cue && cue.color) return cue.color;
+    return fallback !== undefined ? fallback : defaultClipColor(cue);
+}
+
+/** #rgb / #rrggbb -> normalized { h, s, v } (all 0..1). */
+export function hexToHsv(color) {
+    const rgb = parseHex(color);
+    if (!rgb) return { h: 0, s: 0, v: 1 };
+    const [r0, g0, b0] = rgb.map((n) => n / 255);
+    const max = Math.max(r0, g0, b0);
+    const min = Math.min(r0, g0, b0);
+    const d = max - min;
+    let h = 0;
+    if (d !== 0) {
+        switch (max) {
+            case r0: h = (g0 - b0) / d + (g0 < b0 ? 6 : 0); break;
+            case g0: h = (b0 - r0) / d + 2; break;
+            default: h = (r0 - g0) / d + 4; break;
+        }
+        h /= 6;
+    }
+    return { h, s: max === 0 ? 0 : d / max, v: max };
+}
+
+/** Normalized HSV -> #rrggbb. Hue wraps; saturation/value clamp to 0..1. */
+export function hsvToHex(h, s, v) {
+    const hh = (((Number(h) || 0) % 1) + 1) % 1;
+    const ss = Math.max(0, Math.min(1, Number(s) || 0));
+    const vv = Math.max(0, Math.min(1, Number(v) || 0));
+    const i = Math.floor(hh * 6);
+    const f = hh * 6 - i;
+    const p = vv * (1 - ss);
+    const q = vv * (1 - f * ss);
+    const t = vv * (1 - (1 - f) * ss);
+    let r, g, b;
+    switch (i % 6) {
+        case 0: r = vv; g = t; b = p; break;
+        case 1: r = q; g = vv; b = p; break;
+        case 2: r = p; g = vv; b = t; break;
+        case 3: r = p; g = q; b = vv; break;
+        case 4: r = t; g = p; b = vv; break;
+        default: r = vv; g = p; b = q; break;
+    }
+    const toHex = (x) => Math.round(x * 255).toString(16).padStart(2, '0');
+    return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
+
+/**
+ * The effective solid colour of a Color effect, matching utils/effects.js:
+ * HSV params take priority when all three are present; otherwise fall back to
+ * the stored hex `color`. Keeps pickers/swatches aligned with laser output.
+ */
+export function effectSolidColor(params = {}) {
+    const { hue, saturation, brightness, color } = params || {};
+    if (hue !== undefined && saturation !== undefined && brightness !== undefined) {
+        return hsvToHex(hue, saturation, brightness);
+    }
+    return typeof color === 'string' ? color : '#ffffff';
+}
+
+/** Clamped 0..255 RGB channels -> #rrggbb (for the generator point-colour picker). */
+export function rgbToHex(r, g, b) {
+    const chan = (v) => Math.max(0, Math.min(255, Math.round(Number(v ?? 255) || 0)))
+        .toString(16).padStart(2, '0');
+    return `#${chan(r)}${chan(g)}${chan(b)}`;
 }
