@@ -5,7 +5,7 @@ import getRelativePath from '../../utils/pathUtils';
 import { formatTimecode } from '../../utils/timelineTime';
 import { generatorDefinitions } from '../../utils/generatorDefinitions';
 import { effectDefinitions } from '../../utils/effectDefinitions';
-import { cueColorOrDefault } from '../../utils/timelineClipColor';
+import { cueColorOrDefault, hexToHsv, effectSolidColor, parseHex, rgbToHex } from '../../utils/timelineClipColor';
 import {
     getLaneParam,
     getLaneGenParam,
@@ -32,10 +32,9 @@ const ClipColorField = ({
     const list = Array.isArray(cues) ? cues.filter(Boolean) : [cues].filter(Boolean);
     if (list.length === 0) return null;
 
-    const allSame = list.every((c) => (c.color || null) === (list[0].color || null));
-    // Mixed / unset selections fall back to the cue-type default so the
-    // <input type="color"> always has a valid value to show.
-    const shown = allSame ? cueColorOrDefault(list[0]) : cueColorOrDefault(list[0]);
+    // Unset / mixed selections fall back to the cue-type default (ILDA blue,
+    // generator amber) so the picker reflects the colour the block actually shows.
+    const shown = cueColorOrDefault(list[0]);
     const hasCustom = list.some((c) => !!c.color);
 
     return (
@@ -119,6 +118,25 @@ const GeneratorParams = ({ cue }) => {
             <div className="timeline-inspector-hint">
                 Drag <span className="timeline-gen-drag">✥</span> onto an automation lane to animate that param.
             </div>
+            {/* Quick picker for the shape's point colour, linked to the R/G/B
+                sliders below for precise/automated colour control. Independent
+                of the clip's track-block colour (cue.color), which is display-only. */}
+            <label className="timeline-field" title={t('ui.shape_point_colour')}>
+                <span>{t('ui.shape_point_colour')}</span>
+                <input
+                    type="color"
+                    value={rgbToHex(
+                        params.r ?? def.defaultParams.r,
+                        params.g ?? def.defaultParams.g,
+                        params.b ?? def.defaultParams.b,
+                    )}
+                    onChange={(e) => {
+                        const rgb = parseHex(e.target.value);
+                        if (rgb) actions.updateCue(cue.id, { generatorParams: { ...params, r: rgb[0], g: rgb[1], b: rgb[2] } });
+                    }}
+                    aria-label={t('ui.shape_point_colour')}
+                />
+            </label>
             {def.paramControls.map((ctrl) => {
                 const visible = ctrl.condition ? ctrl.condition(params) : true;
                 if (!visible) return null;
@@ -244,31 +262,6 @@ const CueEffectToggles = ({ cues }) => {
     };
     const setParam = (effectId, paramId, value) => setParams(effectId, { [paramId]: value });
 
-    const hexToHsv = (hex) => {
-        if (!hex || typeof hex !== 'string') return { h: 0, s: 0, v: 1 };
-        const clean = hex.replace('#', '');
-        const full = clean.length === 3 ? clean.split('').map((ch) => ch + ch).join('') : clean;
-        if (full.length !== 6) return { h: 0, s: 0, v: 1 };
-        const r = parseInt(full.slice(0, 2), 16) / 255;
-        const g = parseInt(full.slice(2, 4), 16) / 255;
-        const b = parseInt(full.slice(4, 6), 16) / 255;
-        const max = Math.max(r, g, b), min = Math.min(r, g, b);
-        const d = max - min;
-        let h = 0;
-        const s = max === 0 ? 0 : d / max;
-        const v = max;
-        if (d !== 0) {
-            switch (max) {
-                case r: h = (g - b) / d + (g < b ? 6 : 0); break;
-                case g: h = (b - r) / d + 2; break;
-                case b: h = (r - g) / d + 4; break;
-                default: h = 0;
-            }
-            h /= 6;
-        }
-        return { h, s, v };
-    };
-
     const rows = [];
     for (const effectId of effectIds) {
         const def = effectDefinitions.find((d) => d.id === effectId);
@@ -306,7 +299,7 @@ const CueEffectToggles = ({ cues }) => {
                         <label className="timeline-field">
                             <input
                                 type="color"
-                                value={typeof val === 'string' ? val : '#ffffff'}
+                                value={effectId === 'color' && ctrl.id === 'color' ? effectSolidColor(resolved) : (typeof val === 'string' ? val : '#ffffff')}
                                 onChange={(e) => {
                                     const hex = e.target.value;
                                     if (effectId === 'color' && ctrl.id === 'color') {
@@ -453,27 +446,22 @@ const AutoClipPanel = ({ lane, clip, playheadSec }) => {
             );
         }
         if (c.type === 'color') {
+            const defParams = defObj?.defaultParams || {};
+            const shown = (defObj?.id === 'color' && c.id === 'color')
+                ? effectSolidColor({ ...defParams, ...values })
+                : (typeof val === 'string' ? val : '#ffffff');
             return (
                 <label key={c.id} className="timeline-field">
                     <span>{c.label}</span>
                     <input
                         type="color"
-                        value={typeof val === 'string' ? val : '#ffffff'}
+                        value={shown}
                         onChange={(e) => {
                             const hex = e.target.value;
                             if (defObj?.id === 'color' && c.id === 'color') {
-                                const clean = hex.replace('#', '');
-                                const full = clean.length === 3 ? clean.split('').map((ch) => ch + ch).join('') : clean;
-                                if (full.length === 6) {
-                                    const r = parseInt(full.slice(0, 2), 16) / 255;
-                                    const g = parseInt(full.slice(2, 4), 16) / 255;
-                                    const b = parseInt(full.slice(4, 6), 16) / 255;
-                                    const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
-                                    let h = 0; const sat = max === 0 ? 0 : d / max; const v = max;
-                                    if (d !== 0) { switch (max) { case r: h = (g - b) / d + (g < b ? 6 : 0); break; case g: h = (b - r) / d + 2; break; case b: h = (r - g) / d + 4; break; default: h = 0; } h /= 6; }
-                                    update({ values: { ...values, color: hex, hue: h, saturation: sat, brightness: v } });
-                                    return;
-                                }
+                                const hsv = hexToHsv(hex);
+                                update({ values: { ...values, color: hex, hue: hsv.h, saturation: hsv.s, brightness: hsv.v } });
+                                return;
                             }
                             setValue(c.id, hex);
                         }}

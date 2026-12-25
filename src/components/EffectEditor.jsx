@@ -7,6 +7,7 @@ import DualRangeSlider from './DualRangeSlider';
 import CollapsiblePanel from './CollapsiblePanel';
 import AnimationControls from './AnimationControls';
 import ColorPicker from './ColorPicker';
+import { hsvToHex, effectSolidColor } from '../utils/timelineClipColor';
 import { PresetSelector } from './PresetSelector';
 
 const EffectParameter = ({ control, value, onChange, animSettings, onAnimChange, effectId, context, progressRef, workerId, clipDuration, bpm, getFftLevels, uiState, onUpdateUiState, paramKey, link = null }) => {
@@ -323,21 +324,9 @@ const syncMatrixGroupPick = (onParamChange) => (name, group) => {
 };
 
 const ColorEffectEditor = ({ effect, onParamChange, syncSettings, onSetParamSync, context, progressRef, workerId, clipDuration, bpm, getFftLevels, uiState, onUpdateUiState }) => {
-    const { mode, color, paletteColors = [], paletteSize = 4 } = effect.params;
+    const { mode, hue, saturation, brightness, paletteColors = [], paletteSize = 4 } = effect.params;
     const [activePaletteIndex, setActivePaletteIndex] = useState(0);
     const { t } = useTranslation();
-
-    // Track advanced HSV visibility in clip UI state
-    const showHsv = !!uiState?.showHsv?.[effect.instanceId || effect.id];
-    const setShowHsv = (val) => {
-        if (onUpdateUiState) {
-            onUpdateUiState({
-                showHsv: {
-                    [effect.instanceId || effect.id]: val
-                }
-            });
-        }
-    };
 
     const updatePaletteColor = (hex) => {
         const newColors = [...paletteColors];
@@ -348,36 +337,10 @@ const ColorEffectEditor = ({ effect, onParamChange, syncSettings, onSetParamSync
 
     const effectDefinition = effectDefinitions.find(d => d.id === 'color');
 
-    // Helper to convert Hex to HSV for the sliders
-    const hexToHsvLocal = (hex) => {
-        if (!hex) return { h: 0, s: 0, v: 1 };
-        const r = parseInt(hex.slice(1, 3), 16) / 255;
-        const g = parseInt(hex.slice(3, 5), 16) / 255;
-        const b = parseInt(hex.slice(5, 7), 16) / 255;
-        const max = Math.max(r, g, b), min = Math.min(r, g, b);
-        let h, s, v = max;
-        const d = max - min;
-        s = max === 0 ? 0 : d / max;
-        if (max === min) h = 0;
-        else {
-            switch (max) {
-                case r: h = (g - b) / d + (g < b ? 6 : 0); break;
-                case g: h = (b - r) / d + 2; break;
-                case b: h = (r - g) / d + 4; break;
-            }
-            h /= 6;
-        }
-        return { h, s, v };
-    };
-
-    const handleColorPickerChange = (hex) => {
-        onParamChange('color', hex);
-        // Also update HSV params for animation base values
-        const hsv = hexToHsvLocal(hex);
-        onParamChange('hue', hsv.h);
-        onParamChange('saturation', hsv.s);
-        onParamChange('brightness', hsv.v);
-    };
+    // applyColor() takes HSV in preference to `color`, so pickers/swatches must
+    // reflect the effective HSV colour (including legacy projects where `color`
+    // was left at #ffffff while HSV defaults to red).
+    const effectiveSolidColor = effectSolidColor(effect.params);
 
     const presets = [
         { name: 'RGBY', colors: ['#ff0000', '#00ff00', '#0000ff', '#ffff00'] },
@@ -386,7 +349,7 @@ const ColorEffectEditor = ({ effect, onParamChange, syncSettings, onSetParamSync
         { name: 'ICE', colors: ['#0000ff', '#0088ff', '#00ffff', '#ffffff'] }
     ];
 
-    const renderParam = (id) => {
+    const renderParam = (id, onChangeValue = null) => {
         const control = effectDefinition.paramControls.find(c => c.id === id);
         if (!control) return null;
         const paramKey = `${effect.instanceId || effect.id}.${control.id}`;
@@ -395,7 +358,7 @@ const ColorEffectEditor = ({ effect, onParamChange, syncSettings, onSetParamSync
                 key={id}
                 control={control}
                 value={effect.params[id]}
-                onChange={(val) => onParamChange(id, val)}
+                onChange={(val) => (onChangeValue || onParamChange)(id, val)}
                 animSettings={syncSettings[paramKey]}
                 onAnimChange={(newSettings) => onSetParamSync(paramKey, newSettings)}
                 effectId={effect.id}
@@ -417,27 +380,20 @@ const ColorEffectEditor = ({ effect, onParamChange, syncSettings, onSetParamSync
             {renderParam('mode')}
 
             {mode === 'solid' && (
-                <div style={{ marginTop: '10px' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '5px' }}>
-                        <label style={{ fontSize: '11px', color: '#aaa' }}>{t('ui.pick_color')}</label>
-                        <button 
-                            className={`anim-toggle-btn ${showHsv ? 'active' : ''}`}
-                            style={{ background: 'none', border: 'none', color: showHsv ? 'var(--theme-color)' : '#666', cursor: 'pointer', padding: 0, fontSize: '14px' }}
-                            onClick={() => setShowHsv(!showHsv)}
-                            title={t('ui.advanced_hsv_controls')}
-                        >⚙</button>
-                    </div>
-                    
-                    {!showHsv && <ColorPicker color={color || '#ffffff'} onChange={handleColorPickerChange} />}
-                    
-                    {showHsv && (
-                        <div className="hsv-sliders" style={{ padding: '5px', background: 'rgba(0,0,0,0.2)', borderRadius: '4px' }}>
-                            {renderParam('hue')}
-                            {renderParam('saturation')}
-                            {renderParam('brightness')}
-                            <div style={{ marginTop: '5px', height: '10px', borderRadius: '2px', background: color || '#ffffff', border: '1px solid #444' }} />
-                        </div>
-                    )}
+                <div className="hsv-sliders" style={{ marginTop: '10px', padding: '5px', background: 'rgba(0,0,0,0.2)', borderRadius: '4px' }}>
+                    {renderParam('hue', (id, val) => {
+                        onParamChange(id, val);
+                        onParamChange('color', hsvToHex(val, saturation, brightness));
+                    })}
+                    {renderParam('saturation', (id, val) => {
+                        onParamChange(id, val);
+                        onParamChange('color', hsvToHex(hue, val, brightness));
+                    })}
+                    {renderParam('brightness', (id, val) => {
+                        onParamChange(id, val);
+                        onParamChange('color', hsvToHex(hue, saturation, val));
+                    })}
+                    <div style={{ marginTop: '5px', height: '10px', borderRadius: '2px', background: effectiveSolidColor, border: '1px solid #444' }} />
                 </div>
             )}
 

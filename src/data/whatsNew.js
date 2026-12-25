@@ -1,8 +1,8 @@
 ﻿export const WHATS_NEW = [
   {
-    version: '0.3.5-experimental',
-    date: '2026-12-15',
-    title: '0.3.5 Experimental',
+    version: '0.3.5',
+    date: '2026-12-25',
+    title: '0.3.5',
     sections: [
       {
         title: 'Added',
@@ -25,7 +25,9 @@
       {
         title: 'Fixed',
         items: [
-          'Timeline Color effect: solid color picker updates output correctly, HSV/saturation defaults no longer desaturate picked colors, and palette-mode color pickers are available in the timeline inspector/effect-clip editor.',
+          'Timeline Color effect: HSV/saturation defaults no longer desaturate picked colors, and palette-mode color pickers are available in the timeline inspector/effect-clip editor.',
+          'Timeline/Show Control color pickers show the effective HSV colour (default red, not white), a short Color effect clip no longer paints the whole generator clip red — per-clip colour overrides apply only while that effect is active and never override automated hue/saturation/brightness curves — and the separate solid-mode hex pickers were removed in favour of the HSV sliders (hex, RGB and HSV now resolve through one canonical colour path; rainbow/palette modes override the generator colour while active).',
+          'Timeline clip colour picker now shows each clip\'s type default (amber for generators, blue for ILDA) instead of always showing blue; clip-header colour remains display-only, and generator point colour now has a picker linked to the R/G/B sliders.',
           'Timeline trim: start-handle trim no longer conflicts with move drag; ILDA trim now crops the frame window (skips trimmed frames) without compounding across pointer moves.',
           'Timeline preview clears the last frame when no clip is active (fixes frozen preview after clip end/gap).',
           'Keyboard shortcut mappings distinguish numpad keys from main-row digit keys (Numpad1 vs Digit1).',

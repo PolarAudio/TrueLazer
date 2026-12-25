@@ -92,7 +92,9 @@ export const effectDefinitions = [
     defaultParams: {
       ...matrixDefaultParams,
       mode: 'solid',
-      color: '#ffffff',
+      // Must match the HSV defaults below (hue 0, saturation 1, brightness 1 = red),
+      // otherwise pickers show white while the laser outputs red.
+      color: '#ff0000',
       r: 255,
       g: 255,
       b: 255,
@@ -110,7 +112,8 @@ export const effectDefinitions = [
     },
     paramControls: [
       { id: 'mode', label: 'Mode', type: 'select', options: ['solid', 'rainbow', 'palette'] },
-      { id: 'color', label: 'Color', type: 'color', showIf: { mode: 'solid' } },
+      // Solid colour is edited through the HSV sliders (hue/saturation/brightness);
+      // `color` hex in defaultParams is kept in sync as the canonical hex mirror.
       { id: 'brightness', label: 'Brightness', type: 'range', min: 0, max: 1, step: 0.001 },
       { id: 'hue', label: 'Hue', type: 'range', min: 0, max: 1, step: 0.001, showIf: { mode: 'solid' } },
       { id: 'saturation', label: 'Saturation', type: 'range', min: 0, max: 1, step: 0.001, showIf: { mode: 'solid' } },

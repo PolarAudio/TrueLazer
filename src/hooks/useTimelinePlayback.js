@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTimeline, getTimelineDuration, getChannelOutputs, isChannelAudible } from '../contexts/TimelineContext';
 import { useIldaParserWorker } from '../contexts/IldaParserWorkerContext';
 import { useAudio } from '../contexts/AudioContext.jsx';
-import { applyLanesToPoints, buildChannelEffects, buildGeneratorOverrides, applyCueEffectOverrides } from '../utils/timelineAutomation';
+import { applyLanesToPoints, buildChannelEffects, buildGeneratorOverrides, applyCueEffectOverrides, automationClipAt } from '../utils/timelineAutomation';
 import { applyEffects, applyOutputProcessingWithDwell } from '../utils/effects';
 import { mergeSourceFrames, composeChannelFrame, MERGE_MODE, BLEND, trimTrailingBlanks, hasLitPoints } from '../utils/layerMerge';
 import { optimizePoints } from '../utils/optimizer';
@@ -769,9 +769,20 @@ export function useTimelinePlayback() {
         // per-channel effect stack and applied through the main app's engine.
         const legacyLanes = chLanes.filter((l) => !(l && (l.effectId || (l.genId && l.genParamId))));
         if (legacyLanes.length > 0) frame = applyLanesToPoints(frame, legacyLanes, t);
+        // Params driven by active automation curves must not be overwritten by
+        // a clip's legacy static colour override (which carries hue/sat/brightness
+        // derived from a hex colour).
+        const curveDrivenParams = new Set();
+        for (const lane of chLanes) {
+            const clip = automationClipAt(lane, t);
+            if (clip && clip.effectId === 'color' && clip.paramId && !clip.muted) {
+                curveDrivenParams.add(clip.paramId);
+            }
+        }
         const effects = applyCueEffectOverrides(
             buildChannelEffects(chLanes, t, ch.id),
             pick?.effectOverrides,
+            curveDrivenParams,
         );
         if (effects.length > 0) {
             const res = applyEffects({ points: frame, isTypedArray: true }, effects, {

@@ -751,18 +751,21 @@ export function applyColor(points, numPoints, params, time = 0, matrixPhase = 0)
             }
         }
     } else {
-        let fr = r, fg = g, fb = b;
-
-        // HSV params drive the color when present (supports hue driver/animation).
-        // The solid color picker syncs HSV on change, so hex and HSV stay aligned.
-        // (Default saturation is 1.0 so unsynced legacy states don't desaturate.)
+        // One canonical solid-colour path: HSV sliders/curves win when present;
+        // hex `color` and legacy r/g/b are converted into the same HSV space so
+        // matrixPhase, brightness and hue automation behave identically across
+        // every representation and every UI (Show Control, Timeline, presets).
+        let solidHsv = null;
         if (hue !== undefined && saturation !== undefined && brightness !== undefined) {
-            const offsetHue = (((hue + matrixPhase) % 1) + 1) % 1;
-            [fr, fg, fb] = hsvToRgb(offsetHue, saturation, brightness);
+            solidHsv = { h: hue, s: saturation, v: brightness };
         } else if (color) {
             const c = hexToRgb(color);
-            fr = c.r; fg = c.g; fb = c.b;
+            solidHsv = rgbToHsv(c.r, c.g, c.b);
+        } else {
+            solidHsv = rgbToHsv(r, g, b);
         }
+        const offsetHue = (((solidHsv.h + matrixPhase) % 1) + 1) % 1;
+        const [fr, fg, fb] = hsvToRgb(offsetHue, solidHsv.s, solidHsv.v);
 
         if (cycleSpeed !== 0) {
             let hueNorm = ((cycleTime * (50 / 360)) + matrixPhase) % 1.0;

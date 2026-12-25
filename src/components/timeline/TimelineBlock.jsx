@@ -2,7 +2,7 @@ import { useTranslation } from '../../i18n';
 import React, { useCallback, useMemo, useRef } from 'react';
 import { useTimeline, getAdjacentCues } from '../../contexts/TimelineContext';
 import { timeToPx, pxToTime, snapToGrid } from '../../utils/timelineTime';
-import { clipBlockStyle } from '../../utils/timelineClipColor';
+import { clipBlockStyle, cueColorOrDefault } from '../../utils/timelineClipColor';
 import paletteFillUrl from 'bootstrap-icons/icons/palette-fill.svg?url';
 
 /**
@@ -212,7 +212,7 @@ const TimelineBlock = ({
             </button>
             <input
                 type="color"
-                value={cue.color || '#0089ff'}
+                value={cue.color || cueColorOrDefault(cue)}
                 onPointerDown={(e) => { e.stopPropagation(); }}
                 onClick={(e) => e.stopPropagation()}
                 onChange={(e) => { e.stopPropagation(); actions.updateCue(cue.id, { color: e.target.value }); }}

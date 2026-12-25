@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseHex, toRgba, clipBlockStyle, cueColorOrDefault } from './timelineClipColor';
+import { parseHex, toRgba, clipBlockStyle, cueColorOrDefault, rgbToHex } from './timelineClipColor';
 
 // The overlap-stripe fix depends on this returning a style ONLY when the user
 // picked a colour. If it returned one for an uncoloured cue it would inline a
@@ -86,5 +86,27 @@ describe('cueColorOrDefault', () => {
         expect(cueColorOrDefault({})).toBe('#0089ff');
         expect(cueColorOrDefault({ color: null })).toBe('#0089ff');
         expect(cueColorOrDefault(null, '#ffd400')).toBe('#ffd400');
+    });
+
+    it('uses the type default matching the CSS block colour (generator amber, ILDA blue)', () => {
+        expect(cueColorOrDefault({ type: 'GENERATOR' })).toBe('#ffd400');
+        expect(cueColorOrDefault({ type: 'ILDA' })).toBe('#0089ff');
+        expect(cueColorOrDefault({ type: 'GENERATOR', color: null })).toBe('#ffd400');
+        expect(cueColorOrDefault({ type: 'GENERATOR', color: '#12ab34' })).toBe('#12ab34');
+    });
+});
+
+describe('rgbToHex', () => {
+    it('formats and clamps generator R/G/B channels', () => {
+        expect(rgbToHex(0, 128, 255)).toBe('#0080ff');
+        expect(rgbToHex(undefined, undefined, undefined)).toBe('#ffffff');
+        expect(rgbToHex(-5, 300, 18.6)).toBe('#00ff13');
+    });
+
+    it('round-trips picker hex <-> generator R/G/B sliders', () => {
+        for (const hex of ['#000000', '#ff0000', '#12ab34', '#0080ff', '#ffffff']) {
+            const [r, g, b] = parseHex(hex);
+            expect(rgbToHex(r, g, b)).toBe(hex);
+        }
     });
 });

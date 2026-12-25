@@ -1,5 +1,6 @@
 import { effectDefinitions } from './effectDefinitions';
 import { generatorDefinitions } from './generatorDefinitions';
+import { hexToHsv } from './timelineClipColor';
 
 /**
  * Timeline automation: Bezier keyframe evaluation + scalar transforms applied
@@ -262,7 +263,7 @@ export function collectCueOverridableEffects(lanes = []) {
  * fresh default-param instance is created for them here. When nothing applies
  * the array is returned as-is.
  */
-export function applyCueEffectOverrides(effects = [], overrides = {}) {
+export function applyCueEffectOverrides(effects = [], overrides = {}, curveDrivenParams = null) {
     if (!overrides || Object.keys(overrides).length === 0) return effects;
     let changed = false;
     const out = [...effects];
@@ -274,23 +275,47 @@ export function applyCueEffectOverrides(effects = [], overrides = {}) {
         for (let i = 0; i < out.length; i++) {
             if (out[i].id === effId) indices.push(i);
         }
+        // A per-clip colour override only recolours an ACTIVE Color effect. It
+        // must never invent a full-cue default-red Color effect outside the
+        // automation clip's time window — that painted the generator's whole
+        // clip red and hid the generator's own colour sliders/picker.
+        if (effId === 'color' && indices.length === 0) continue;
         if (indices.length === 0) {
             out.push({ id: effId, instanceId: `override.${effId}`, params: { ...(def.defaultParams || {}) } });
             indices.push(out.length - 1);
             changed = true;
         }
+        // applyColor() prefers HSV over hex, so a colour-picker override must
+        // also sync hue/saturation/brightness onto the active effect instance.
+        const colorHsv = effId === 'color' && typeof set.color === 'string' ? hexToHsv(set.color) : null;
         for (const idx of indices) {
             let target = out[idx];
             let effOut = null;
-            for (const paramId of Object.keys(set)) {
-                const ctrl = (def.paramControls || []).find((c) => c.id === paramId);
-                if (!ctrl || ctrl.type === 'range') continue;
-                if (target.params[paramId] !== set[paramId]) {
+            const applyParam = (paramId, value) => {
+                if (target.params[paramId] !== value) {
                     if (!effOut) {
                         effOut = { ...target, params: { ...(target.params || {}) } };
                         changed = true;
                     }
-                    effOut.params[paramId] = set[paramId];
+                    effOut.params[paramId] = value;
+                }
+            };
+            for (const paramId of Object.keys(set)) {
+                const ctrl = (def.paramControls || []).find((c) => c.id === paramId);
+                if (!ctrl || ctrl.type === 'range') continue;
+                applyParam(paramId, set[paramId]);
+            }
+            if (colorHsv) {
+                // Automation curves always win over a legacy static `color`
+                // override's derived HSV — otherwise a hue/saturation/brightness
+                // curve on the Color effect appeared to do nothing.
+                for (const [hsvKey, hsvVal] of [
+                    ['hue', colorHsv.h],
+                    ['saturation', colorHsv.s],
+                    ['brightness', colorHsv.v],
+                ]) {
+                    if (curveDrivenParams && curveDrivenParams.has(hsvKey)) continue;
+                    applyParam(hsvKey, hsvVal);
                 }
             }
             if (effOut) out[idx] = effOut;
